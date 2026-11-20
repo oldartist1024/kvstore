@@ -1,0 +1,1 @@
+/usr/bin/cc -rdynamic CMakeFiles/nty_http_epoll.dir/nty_http_epoll.c.o -o /home/oldartist/零声学习/kvstore/NtyCo/bin/nty_http_epoll  /home/oldartist/零声学习/kvstore/NtyCo/lib/libnty_core.a -lcrypto -lpthread -lssl 
