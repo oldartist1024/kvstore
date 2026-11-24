@@ -10,7 +10,7 @@ import (
 )
 
 func main() {
-	conn, err := net.Dial("tcp", "192.168.243.131:2000")
+	conn, err := net.Dial("tcp", "127.0.0.1:28888")
 	if err != nil {
 		fmt.Println("connect failed: ", err)
 		os.Exit(1)

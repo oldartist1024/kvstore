@@ -5,8 +5,7 @@
  * SET/GET/MOD/DEL/EXIST 都先定位桶，再沿链表比较完整 key。
  * 平均查找复杂度通常接近 O(1)，但取决于哈希分布和负载因子。
  *
- * 重要区别：本文件没有 pthread mutex；它不是线程安全实现。另一个 hash.c 是独立示例，
- * 其中有互斥锁，但并未被主 KV 服务的 Makefile 编译进来。
+ * 本引擎不加锁。带互斥锁的 hash.c 是独立示例，位于主服务构建目标之外。
  */
 
 #include <stdio.h>
@@ -23,7 +22,7 @@
 
 
 
-/* 主 KV 服务使用的哈希引擎全局实例。 */
+// 当前服务进程的哈希表实例，所有 H* 命令共享它。
 kvs_hash_t global_hash;
 
 
@@ -52,7 +51,6 @@ hashnode_t *_create_node(char *key, char *value) {
 	hashnode_t *node = (hashnode_t*)kvs_malloc(sizeof(hashnode_t));
 	if (!node) return NULL;
 	
-#if ENABLE_KEY_POINTER
 	char *kcopy = kvs_malloc(strlen(key) + 1);
 	if (kcopy == NULL) return NULL;
 	memset(kcopy, 0, strlen(key) + 1);
@@ -70,17 +68,12 @@ hashnode_t *_create_node(char *key, char *value) {
 
 	node->value = kvalue;
 	
-#else
-	strncpy(node->key, key, MAX_KEY_LEN);
-	strncpy(node->value, value, MAX_VALUE_LEN);
-#endif
 	node->next = NULL;
 
 	return node;
 }
 
 
-//
 /* 创建桶数组。注意当前 malloc 后没有将 nodes 数组清零，未初始化桶指针可能导致异常。 */
 int kvs_hash_create(kvs_hash_t *hash) {
 
@@ -123,7 +116,6 @@ void kvs_hash_destory(kvs_hash_t *hash) {
 // 5 + 2
 
 // mp
-/* 插入键值对：检查当前桶是否已有相同 key，再将新节点插入链表头部。当前没有加锁。 */
 int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 
 	if (!hash || !key || !value) return -1;
@@ -131,16 +123,19 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 	int idx = _hash(key, MAX_TABLE_SIZE);
 
 	hashnode_t *node = hash->nodes[idx];
-#if 1
+
+	// 同一桶可以存放不同的键，比较完整的 key 才能确认是否重复。
 	while (node != NULL) {
 		if (strcmp(node->key, key) == 0) { // exist
 			return 1;
 		}
 		node = node->next;
 	}
-#endif
 
+
+	// 当前实现假定节点分配成功，随后会直接访问 new_node。
 	hashnode_t *new_node = _create_node(key, value);
+	// 先连到旧链表头，再更新桶头，原有节点仍可从桶中访问。
 	new_node->next = hash->nodes[idx];
 	hash->nodes[idx] = new_node;
 	
@@ -150,7 +145,6 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 }
 
 
-/* 在目标桶的冲突链表中查找 key，命中后返回节点内部的 value 指针。当前没有加锁。 */
 char * kvs_hash_get(kvs_hash_t *hash, char *key) {
 
 	if (!hash || !key) return NULL;
@@ -173,7 +167,6 @@ char * kvs_hash_get(kvs_hash_t *hash, char *key) {
 }
 
 
-/* 查找节点并替换 value；先释放旧字符串，再为新 value 分配空间。当前没有加锁。 */
 int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value) {
 
 	if (!hash || !key) return -1;
@@ -245,10 +238,8 @@ int kvs_hash_del(kvs_hash_t *hash, char *key) {
 
 	hashnode_t *tmp = cur->next;
 	cur->next = tmp->next;
-#if ENABLE_KEY_POINTER
 	kvs_free(tmp->key);
 	kvs_free(tmp->value);
-#endif
 	kvs_free(tmp);
 	
 	hash->count --;
@@ -257,7 +248,6 @@ int kvs_hash_del(kvs_hash_t *hash, char *key) {
 }
 
 
-/* 通过 get 的结果判断 key 是否存在；0 表示存在，1 表示不存在。 */
 int kvs_hash_exist(kvs_hash_t *hash, char *key) {
 
 	char *value = kvs_hash_get(hash, key);

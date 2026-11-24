@@ -1,12 +1,12 @@
 /*
  * 文件职责：KV 服务的业务入口与文本协议分发层。
  *
- * 主流程：main -> 初始化三种 KV 引擎 -> 启动选定的网络模型；
+ * 主流程：main -> 初始化四种 KV 引擎 -> 启动选定的网络模型；
  * 网络层收到字节后调用 kvs_protocol；kvs_protocol 分词并识别命令；
- * kvs_filter_protocol 再把命令分发给数组、红黑树或哈希表引擎。
+ * kvs_filter_protocol 再把命令分发给数组、红黑树、哈希表或跳表引擎。
  *
  * 命令前缀约定：SET/GET/... 操作数组，RSET/RGET/... 操作红黑树，
- * HSET/HGET/... 操作哈希表。三套引擎分别保存数据，不是同一份数据的三种索引。
+ * HSET/HGET/... 操作哈希表，SSET/SGET/... 操作跳表。四套引擎分别保存数据，不是同一份数据的三种索引。
  */
 
 #include "kvstore.h"
@@ -24,6 +24,10 @@ extern kvs_rbtree_t global_rbtree;
 extern kvs_hash_t global_hash;
 #endif
 
+#if ENABLE_SKIPTABLE
+extern kvs_skiptable_t global_skiptable;
+#endif
+
 /* 当前只是统一封装 libc 分配器；它没有预分配内存块、空闲链表或对象复用机制。 */
 void *kvs_malloc(size_t size) {
 	return malloc(size);
@@ -38,7 +42,8 @@ void kvs_free(void *ptr) {
 const char *command[] = {
 	"SET", "GET", "DEL", "MOD", "EXIST",
 	"RSET", "RGET", "RDEL", "RMOD", "REXIST",
-	"HSET", "HGET", "HDEL", "HMOD", "HEXIST"
+	"HSET", "HGET", "HDEL", "HMOD", "HEXIST",
+	"SSET", "SGET", "SDEL", "SMOD", "SEXIST",
 };
 
 enum {
@@ -61,7 +66,13 @@ enum {
 	KVS_CMD_HDEL,
 	KVS_CMD_HMOD,
 	KVS_CMD_HEXIST,
-	
+	// skiptable
+	KVS_CMD_SSET,
+	KVS_CMD_SGET,
+	KVS_CMD_SDEL,
+	KVS_CMD_SMOD,
+	KVS_CMD_SEXIST,
+
 	KVS_CMD_COUNT,
 };
 
@@ -122,7 +133,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 	char *key = tokens[1];
 	char *value = tokens[2];
 
-	/* 命令编号按数组 / 红黑树 / 哈希表分段，分支中只做业务分发和响应格式化。 */
+	/* 命令编号按引擎分段，分支中只做业务分发和响应格式化。 */
 	switch(cmd) {
 #if ENABLE_ARRAY
 	case KVS_CMD_SET:
@@ -225,6 +236,58 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		}
 		break;
 #endif
+//skiptable
+#if ENABLE_SKIPTABLE
+	case KVS_CMD_SSET:
+		ret = kvs_skiptable_set(&global_skiptable ,key, value);
+		if (ret < 0) {
+			length = sprintf(response, "ERROR\r\n");
+		} else if (ret == 0) {
+			length = sprintf(response, "OK\r\n");
+		} else {
+			length = sprintf(response, "EXIST\r\n");
+		}
+
+		break;
+	case KVS_CMD_SGET: {
+		char *result = kvs_skiptable_get(&global_skiptable, key);
+		if (result == NULL) {
+			length = sprintf(response, "NO EXIST\r\n");
+		} else {
+			length = sprintf(response, "%s\r\n", result);
+		}
+		break;
+	}
+	case KVS_CMD_SDEL:
+		ret = kvs_skiptable_del(&global_skiptable ,key);
+		if (ret < 0) {
+			length = sprintf(response, "ERROR\r\n");
+		} else if (ret == 0) {
+			length = sprintf(response, "OK\r\n");
+		} else {
+			length = sprintf(response, "NO EXIST\r\n");
+		}
+		break;
+	case KVS_CMD_SMOD:
+		ret = kvs_skiptable_mod(&global_skiptable ,key, value);
+		if (ret < 0) {
+			length = sprintf(response, "ERROR\r\n");
+		} else if (ret == 0) {
+			length = sprintf(response, "OK\r\n");
+		} else {
+			length = sprintf(response, "NO EXIST\r\n");
+		}
+		break;
+	case KVS_CMD_SEXIST:
+		ret = kvs_skiptable_exist(&global_skiptable ,key);
+		if (ret == 0) {
+			length = sprintf(response, "EXIST\r\n");
+		} else {
+			length = sprintf(response, "NO EXIST\r\n");
+		}
+		break;
+#endif
+
 #if ENABLE_HASH
 	case KVS_CMD_HSET:
 		ret = kvs_hash_set(&global_hash ,key, value);
@@ -275,7 +338,6 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		}
 		break;
 #endif
-
 	/* 未识别的命令会触发断言；当前没有返回统一的 UNKNOWN COMMAND 响应。 */
 	default: 
 		assert(0);
@@ -313,8 +375,12 @@ int kvs_protocol(char *msg, int length, char *response) {  //
 }
 
 
-/* 启动网络服务前分别创建三套独立的内存 KV 引擎。 */
+/* 启动网络服务前分别创建四套独立的内存 KV 引擎。 */
 int init_kvengine(void) {
+
+#if ENABLE_SKIPTABLE
+	if (kvs_skiptable_create(&global_skiptable) != 0) return -1;
+#endif
 
 #if ENABLE_ARRAY
 	memset(&global_array, 0, sizeof(kvs_array_t));
@@ -345,6 +411,9 @@ void dest_kvengine(void) {
 #if ENABLE_HASH
 	kvs_hash_destory(&global_hash);
 #endif
+#if ENABLE_SKIPTABLE
+	kvs_skiptable_destory(&global_skiptable);
+#endif
 
 }
 
@@ -357,7 +426,10 @@ int main(int argc, char *argv[]) {
 
 	int port = atoi(argv[1]);
 
-	init_kvengine();
+	if (init_kvengine() != 0) {
+		fprintf(stderr, "Failed to initialize KV engines\n");
+		return -1;
+	}
 	
 	
 #if (NETWORK_SELECT == NETWORK_REACTOR)

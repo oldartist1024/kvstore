@@ -44,8 +44,8 @@ int recv_msg(int connfd, char *msg, int length) {
 
 
 
-/* 单条用例：发送 msg，接收响应，与期望字符串 pattern 比较；失败时终止测试进程。 */
-void testcase(int connfd, char *msg, char *pattern, char *casename) {
+/* 校验单条响应。性能测试省略逐条 PASS 输出，失败时仍打印具体命令。 */
+static void check_response(int connfd, char *msg, char *pattern, char *casename, int verbose) {
 
 	if (!msg || !pattern || !casename) return ;
 
@@ -55,7 +55,7 @@ void testcase(int connfd, char *msg, char *pattern, char *casename) {
 	recv_msg(connfd, result, MAX_MSG_LENGTH);
 
 	if (strcmp(result, pattern) == 0) {
-		printf("==> PASS ->  %s\n", casename);
+		if (verbose) printf("==> PASS ->  %s\n", casename);
 	} else {
 		printf("==> FAILED -> %s, '%s' != '%s' \n", casename, result, pattern);
 		exit(1);
@@ -64,6 +64,10 @@ void testcase(int connfd, char *msg, char *pattern, char *casename) {
 }
 
 
+
+void testcase(int connfd, char *msg, char *pattern, char *casename) {
+	check_response(connfd, msg, pattern, casename, 1);
+}
 
 /* 创建 IPv4 TCP socket 并连接指定服务端。 */
 int connect_tcpserver(const char *ip, unsigned short port) {
@@ -239,6 +243,59 @@ void hash_testcase(int connfd) {
 }
 
 
+/* 基础操作、重复插入、删除后的查询及相邻节点。 */
+void skiptable_testcase(int connfd) {
+	testcase(connfd, "SSET skip:b King", "OK\r\n", "SSET-b");
+	testcase(connfd, "SSET skip:a Alice", "OK\r\n", "SSET-a");
+	testcase(connfd, "SSET skip:c Carol", "OK\r\n", "SSET-c");
+	testcase(connfd, "SSET skip:b Other", "EXIST\r\n", "SSET-duplicate");
+	testcase(connfd, "SGET skip:b", "King\r\n", "SGET-original");
+	testcase(connfd, "SMOD skip:b Darren", "OK\r\n", "SMOD-b");
+	testcase(connfd, "SGET skip:b", "Darren\r\n", "SGET-modified");
+	testcase(connfd, "SEXIST skip:b", "EXIST\r\n", "SEXIST-b");
+	testcase(connfd, "SDEL skip:b", "OK\r\n", "SDEL-b");
+	testcase(connfd, "SGET skip:b", "NO EXIST\r\n", "SGET-deleted");
+	testcase(connfd, "SMOD skip:b Other", "NO EXIST\r\n", "SMOD-missing");
+	testcase(connfd, "SDEL skip:b", "NO EXIST\r\n", "SDEL-missing");
+	testcase(connfd, "SEXIST skip:b", "NO EXIST\r\n", "SEXIST-missing");
+	testcase(connfd, "SGET skip:a", "Alice\r\n", "SGET-left");
+	testcase(connfd, "SGET skip:c", "Carol\r\n", "SGET-right");
+	testcase(connfd, "SDEL skip:a", "OK\r\n", "SDEL-a");
+	testcase(connfd, "SDEL skip:c", "OK\r\n", "SDEL-c");
+}
+
+/* 单连接依次插入、查询和删除 10000 个不同的 key，共 30000 条请求。 */
+void skiptable_testcase_3w(int connfd) {
+	const int count = 10000;
+	char cmd[128];
+	char expected[128];
+	struct timeval tv_begin, tv_end;
+	gettimeofday(&tv_begin, NULL);
+
+	for (int i = 0; i < count; ++i) {
+		snprintf(cmd, sizeof(cmd), "SSET skip:bench:%d value%d", i, i);
+		check_response(connfd, cmd, "OK\r\n", cmd, 0);
+	}
+
+	for (int i = 0; i < count; ++i) {
+		snprintf(cmd, sizeof(cmd), "SGET skip:bench:%d", i);
+		snprintf(expected, sizeof(expected), "value%d\r\n", i);
+		check_response(connfd, cmd, expected, cmd, 0);
+	}
+
+	for (int i = 0; i < count; ++i) {
+		snprintf(cmd, sizeof(cmd), "SDEL skip:bench:%d", i);
+		check_response(connfd, cmd, "OK\r\n", cmd, 0);
+	}
+
+	gettimeofday(&tv_end, NULL);
+	int time_used = TIME_SUB_MS(tv_end, tv_begin);
+	double qps = time_used > 0 ? 3.0 * count * 1000 / time_used : 0.0;
+	printf("skiptable testcase --> requests: %d, time_used: %d ms, qps: %.0f\n",
+		3 * count, time_used, qps);
+}
+
+
 // testcase 192.168.243.131  2000
 /* 参数：./testcase <server_ip> <port> <mode>；mode 选择不同引擎的测试集合。 */
 int main(int argc, char *argv[]) {
@@ -262,6 +319,10 @@ int main(int argc, char *argv[]) {
 		array_testcase_1w(connfd);
 	} else if (mode == 3) {
 		hash_testcase(connfd);
+	} else if (mode == 4) {
+		skiptable_testcase(connfd);
+	} else if (mode == 5) {
+		skiptable_testcase_3w(connfd);
 	}
 
 	return 0;

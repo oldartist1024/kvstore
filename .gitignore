@@ -15,3 +15,7 @@
 /NtyCo/build/
 /NtyCo/bin/
 /NtyCo/objs/
+
+# harness部分
+/docs
+AGENTS.md

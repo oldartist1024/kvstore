@@ -268,9 +268,9 @@ void rbtree_delete_fixup(rbtree *T, rbtree_node *x) {
 }
 
 /*
- * 删除节点：若 z 有两个孩子，先找其中序后继 y；实际从树中摘除 y，
- * 再把 y 的 key/value 交给 z。若被摘除节点原来是黑色，则执行删除修复。
- * 返回被摘除的节点指针，由上层负责释放。
+ * z 有两个孩子时，选择中序后继 y 摘链。字符串模式下交换两者的键值指针，
+ * 让仍在树中的 z 持有后继的键值，摘下的 y 持有被删除的键值。
+ * 返回实际摘下的节点，由调用方回收。摘下黑色节点时需要恢复黑高。
  */
 rbtree_node *rbtree_delete(rbtree *T, rbtree_node *z) {
 
@@ -289,6 +289,7 @@ rbtree_node *rbtree_delete(rbtree *T, rbtree_node *z) {
 		x = y->right;
 	}
 
+	// x 可以是共享的 nil。修复过程仍需要通过其 parent 定位兄弟节点。
 	x->parent = y->parent;
 	if (y->parent == T->nil) {
 		T->root = x;
@@ -462,6 +463,7 @@ int main() {
 
 typedef struct _rbtree kvs_rbtree_t; 
 
+// 当前服务进程的红黑树实例，所有 R* 命令共享它。
 kvs_rbtree_t global_rbtree;
 
 // 5 + 2
@@ -479,9 +481,8 @@ int kvs_rbtree_create(kvs_rbtree_t *inst) {
 }
 
 /*
- * 销毁树中所有节点并释放 nil 哨兵。
- * 注意：当前 while (!(node = inst->root)) 条件与“root 指向 nil 哨兵”的设计不匹配，
- * 正常非空实例通常不会进入循环，销毁逻辑需要后续修正。
+ * 当前循环只在 root 为 NULL 时进入，而正常空树的 root 指向 nil。
+ * 因此正常树中的数据节点不会由这个循环回收。
  */
 void kvs_rbtree_destory(kvs_rbtree_t *inst) {
 
@@ -557,7 +558,6 @@ int kvs_rbtree_del(kvs_rbtree_t *inst, char *key) {
 	return 0;
 }
 
-/* KV 修改封装：找到节点后替换其 value 字符串。 */
 int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value) {
 
 	if (!inst || !key || !value) return -1;
@@ -578,7 +578,6 @@ int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value) {
 
 }
 
-/* KV 存在性检查：搜索结果为 nil 哨兵时表示不存在。 */
 int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key) {
 
 	if (!inst || !key) return -1;
