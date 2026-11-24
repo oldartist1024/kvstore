@@ -1,1 +1,0 @@
-/usr/bin/cc -rdynamic CMakeFiles/nty_server.dir/nty_server.c.o -o /home/oldartist/零声学习/kvstore/NtyCo/bin/nty_server  /home/oldartist/零声学习/kvstore/NtyCo/lib/libnty_core.a -lcrypto -lpthread -lssl 

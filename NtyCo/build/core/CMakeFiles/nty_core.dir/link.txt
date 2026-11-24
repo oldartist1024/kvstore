@@ -1,2 +1,0 @@
-/usr/bin/ar qc /home/oldartist/零声学习/kvstore/NtyCo/lib/libnty_core.a CMakeFiles/nty_core.dir/nty_coroutine.c.o CMakeFiles/nty_core.dir/nty_epoll.c.o CMakeFiles/nty_core.dir/nty_schedule.c.o CMakeFiles/nty_core.dir/nty_socket.c.o
-/usr/bin/ranlib /home/oldartist/零声学习/kvstore/NtyCo/lib/libnty_core.a

@@ -1,1 +1,0 @@
-/usr/bin/cc -rdynamic CMakeFiles/ntyco_httpd.dir/ntyco_httpd.c.o -o /home/oldartist/零声学习/kvstore/NtyCo/bin/ntyco_httpd  /home/oldartist/零声学习/kvstore/NtyCo/lib/libnty_core.a -lcrypto -lpthread -lssl 

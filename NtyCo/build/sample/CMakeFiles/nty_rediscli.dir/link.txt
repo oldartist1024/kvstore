@@ -1,1 +1,0 @@
-/usr/bin/cc -rdynamic CMakeFiles/nty_rediscli.dir/nty_rediscli.c.o -o /home/oldartist/零声学习/kvstore/NtyCo/bin/nty_rediscli  /home/oldartist/零声学习/kvstore/NtyCo/lib/libnty_core.a -lcrypto -lpthread -lssl 

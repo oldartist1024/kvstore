@@ -1,0 +1,17 @@
+# CMake 构建目录及误在源码目录配置时生成的文件
+/build/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/compile_commands.json
+
+# 旧构建入口可能生成的文件
+*.o
+*.a
+/kvstore
+/testcase
+/kvs_hash
+/kvs_skiptable
+/NtyCo/build/
+/NtyCo/bin/
+/NtyCo/objs/
