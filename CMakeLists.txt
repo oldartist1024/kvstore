@@ -30,6 +30,7 @@ add_executable(kvstore
     kvs_hash.c
     kvs_skiptable.c
     kvs_persistence.c
+    kvs_log_parse.c
 )
 target_include_directories(kvstore PRIVATE "${LIBURING_INCLUDE_DIR}")
 target_link_libraries(kvstore PRIVATE nty_core "${LIBURING_LIBRARY}")

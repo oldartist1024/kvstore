@@ -12,6 +12,7 @@
 #include <errno.h>
 
 #include "kvstore.h"
+#include "kvs_log_parse.h"
 #include "kvs_persistence.h"
 
 
@@ -33,10 +34,10 @@ extern kvs_skiptable_t global_skiptable;
 static kvs_persistence_t skiptable_log = {.fd = -1};
 
 // 写命令已经更新内存。日志失败时终止进程，避免接收后续请求或回复 OK。
-static void persist_skiptable(const char *command, const char *key, const char *value) {
-	if (skiptable_log.fd >= 0 &&
-		kvs_persistence_append(&skiptable_log, command, key, value) < 0) {
-		perror("Failed to append skiptable log");
+static void append_log_or_exit(kvs_persistence_t *log, const char *command,
+                               const char *key, const char *value) {
+	if (kvs_persistence_append_if_enabled(log, command, key, value) < 0) {
+		perror("Failed to append command log");
 		exit(EXIT_FAILURE);
 	}
 }
@@ -257,7 +258,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			persist_skiptable(command[KVS_CMD_SSET], key, value);
+			append_log_or_exit(&skiptable_log, command[KVS_CMD_SSET], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
@@ -278,7 +279,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			persist_skiptable(command[KVS_CMD_SDEL], key, NULL);
+			append_log_or_exit(&skiptable_log, command[KVS_CMD_SDEL], key, NULL);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -289,7 +290,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			persist_skiptable(command[KVS_CMD_SMOD], key, value);
+			append_log_or_exit(&skiptable_log, command[KVS_CMD_SMOD], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -436,7 +437,32 @@ void dest_kvengine(void) {
 
 
 
-/* 初始化引擎并打开可选的跳表日志，再开始监听。 */
+#if ENABLE_SKIPTABLE
+// 严格按日志中的原始命令回放。直接调用引擎，避开会追加日志的协议分发路径。
+static const char *apply_skiptable_record(const char *name, char *key,
+                                          char *value, void *context) {
+	kvs_skiptable_t *table = context;
+	int result;
+	const char *conflict;
+	if (strcmp(name, command[KVS_CMD_SSET]) == 0) {
+		result = kvs_skiptable_set(table, key, value);
+		conflict = "SSET key already exists";
+	} else if (strcmp(name, command[KVS_CMD_SMOD]) == 0) {
+		result = kvs_skiptable_mod(table, key, value);
+		conflict = "SMOD key does not exist";
+	} else if (strcmp(name, command[KVS_CMD_SDEL]) == 0) {
+		result = kvs_skiptable_del(table, key);
+		conflict = "SDEL key does not exist";
+	} else {
+		return "unsupported skiptable command";
+	}
+
+	if (result == 0) return NULL;
+	return result > 0 ? conflict : "skiptable operation failed";
+}
+#endif
+
+/* 初始化引擎并回放可选的跳表日志，全部成功后才开始监听。 */
 int main(int argc, char *argv[]) {
 
 	if (argc != 2 && argc != 3) {
@@ -457,6 +483,15 @@ int main(int argc, char *argv[]) {
 		if (kvs_persistence_open(&skiptable_log, argv[2]) < 0) {
 			fprintf(stderr, "Failed to open skiptable log '%s': %s\n",
 				argv[2], strerror(errno));
+			dest_kvengine();
+			return EXIT_FAILURE;
+		}
+		enum kvs_log_result log_result = kvs_log_read_fd(
+			skiptable_log.fd, argv[2], apply_skiptable_record, &global_skiptable);
+		fflush(stdout);
+		if (log_result != KVS_LOG_OK) {
+			kvs_persistence_close(&skiptable_log);
+			dest_kvengine();
 			return EXIT_FAILURE;
 		}
 #else

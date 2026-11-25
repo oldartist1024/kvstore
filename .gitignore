@@ -19,3 +19,7 @@
 # harness部分
 /docs
 AGENTS.md
+
+/.cache
+
+/demo

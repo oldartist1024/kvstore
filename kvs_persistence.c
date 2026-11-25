@@ -67,15 +67,21 @@ int kvs_persistence_append(kvs_persistence_t *log, const char *command,
     char *line;
     int size;
     if (value) {
-        size = asprintf(&line, "%s %s %s\n", command, key, value);
+        size = asprintf(&line, "%s %s %s\r\n", command, key, value);
     } else {
-        size = asprintf(&line, "%s %s\n", command, key);
+        size = asprintf(&line, "%s %s\r\n", command, key);
     }
     if (size < 0) return -1;
 
     int result = write_full(log->fd, line, (size_t)size);
     free(line);
     return result;
+}
+
+int kvs_persistence_append_if_enabled(kvs_persistence_t *log, const char *command,
+                                      const char *key, const char *value) {
+    if (log->fd < 0) return 0;
+    return kvs_persistence_append(log, command, key, value);
 }
 
 void kvs_persistence_close(kvs_persistence_t *log) {
