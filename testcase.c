@@ -295,7 +295,6 @@ void skiptable_testcase_3w(int connfd) {
 		3 * count, time_used, qps);
 }
 
-
 // testcase 192.168.243.131  2000
 /* 参数：./testcase <server_ip> <port> <mode>；mode 选择不同引擎的测试集合。 */
 int main(int argc, char *argv[]) {
@@ -311,20 +310,22 @@ int main(int argc, char *argv[]) {
 
 	int connfd = connect_tcpserver(ip, port);
 
-	if (mode == 0) {
-		rbtree_testcase_1w(connfd);
-	} else if (mode == 1) {
-		rbtree_testcase_3w(connfd);
-	} else if (mode == 2) {
-		array_testcase_1w(connfd);
-	} else if (mode == 3) {
-		hash_testcase(connfd);
-	} else if (mode == 4) {
-		skiptable_testcase(connfd);
-	} else if (mode == 5) {
-		skiptable_testcase_3w(connfd);
-	}
+	// if (mode == 0) {
+	// 	rbtree_testcase_1w(connfd);
+	// } else if (mode == 1) {
+	// 	rbtree_testcase_3w(connfd);
+	// } else if (mode == 2) {
+	// 	array_testcase_1w(connfd);
+	// } else if (mode == 3) {
+	// 	hash_testcase(connfd);
+	// } else if (mode == 4) {
+	// 	skiptable_testcase(connfd);
+	// } else if (mode == 5) {
+	// 	skiptable_testcase_3w(connfd);
+	// }
 
+	// testcase(connfd, "SSET teacher King", "OK\r\n", "SSET-b");
+	testcase(connfd, "SGET teacher", "King\r\n", "SGET-right");
 	return 0;
 	
 }

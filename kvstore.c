@@ -9,7 +9,10 @@
  * HSET/HGET/... 操作哈希表，SSET/SGET/... 操作跳表。四套引擎分别保存数据，不是同一份数据的三种索引。
  */
 
+#include <errno.h>
+
 #include "kvstore.h"
+#include "kvs_persistence.h"
 
 
 #if ENABLE_ARRAY
@@ -26,6 +29,17 @@ extern kvs_hash_t global_hash;
 
 #if ENABLE_SKIPTABLE
 extern kvs_skiptable_t global_skiptable;
+
+static kvs_persistence_t skiptable_log = {.fd = -1};
+
+// 写命令已经更新内存。日志失败时终止进程，避免接收后续请求或回复 OK。
+static void persist_skiptable(const char *command, const char *key, const char *value) {
+	if (skiptable_log.fd >= 0 &&
+		kvs_persistence_append(&skiptable_log, command, key, value) < 0) {
+		perror("Failed to append skiptable log");
+		exit(EXIT_FAILURE);
+	}
+}
 #endif
 
 /* 当前只是统一封装 libc 分配器；它没有预分配内存块、空闲链表或对象复用机制。 */
@@ -243,6 +257,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
+			persist_skiptable(command[KVS_CMD_SSET], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
@@ -263,6 +278,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
+			persist_skiptable(command[KVS_CMD_SDEL], key, NULL);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -273,6 +289,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
+			persist_skiptable(command[KVS_CMD_SMOD], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -419,10 +436,13 @@ void dest_kvengine(void) {
 
 
 
-/* 程序入口：命令行参数为监听起始端口；随后初始化引擎并启动网络模型。 */
+/* 初始化引擎并打开可选的跳表日志，再开始监听。 */
 int main(int argc, char *argv[]) {
 
-	if (argc != 2) return -1;
+	if (argc != 2 && argc != 3) {
+		fprintf(stderr, "Usage: %s <port> [skiptable-log]\n", argv[0]);
+		return EXIT_FAILURE;
+	}
 
 	int port = atoi(argv[1]);
 
@@ -432,6 +452,19 @@ int main(int argc, char *argv[]) {
 	}
 	
 	
+	if (argc == 3) {
+#if ENABLE_SKIPTABLE
+		if (kvs_persistence_open(&skiptable_log, argv[2]) < 0) {
+			fprintf(stderr, "Failed to open skiptable log '%s': %s\n",
+				argv[2], strerror(errno));
+			return EXIT_FAILURE;
+		}
+#else
+		fprintf(stderr, "Skiptable persistence requires ENABLE_SKIPTABLE\n");
+		return EXIT_FAILURE;
+#endif
+	}
+
 #if (NETWORK_SELECT == NETWORK_REACTOR)
 	reactor_start(port, kvs_protocol);  //
 #elif (NETWORK_SELECT == NETWORK_PROACTOR)
@@ -440,6 +473,9 @@ int main(int argc, char *argv[]) {
 	ntyco_start(port, kvs_protocol);
 #endif
 
+#if ENABLE_SKIPTABLE
+	if (skiptable_log.fd >= 0) kvs_persistence_close(&skiptable_log);
+#endif
 	dest_kvengine();
 
 }
