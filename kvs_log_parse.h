@@ -9,7 +9,8 @@ enum kvs_log_result {
     KVS_LOG_ERROR,
 };
 
-// 处理一条已通过格式检查的记录。字段只在调用期间借用，SDEL 的 value 为 NULL。
+// 处理一条已通过字段结构检查的记录。字段只在调用期间借用，缺少 value 时传 NULL。
+// 命令及其参数约束由 handler 检查。
 // 返回 NULL 表示成功。失败时返回在回调结束后仍可读取的错误说明。
 typedef const char *(*kvs_log_record_handler)(const char *command, char *key,
                                               char *value, void *context);

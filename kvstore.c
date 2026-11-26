@@ -31,17 +31,10 @@ extern kvs_hash_t global_hash;
 #if ENABLE_SKIPTABLE
 extern kvs_skiptable_t global_skiptable;
 
-static kvs_persistence_t skiptable_log = {.fd = -1};
-
-// 写命令已经更新内存。日志失败时终止进程，避免接收后续请求或回复 OK。
-static void append_log_or_exit(kvs_persistence_t *log, const char *command,
-                               const char *key, const char *value) {
-	if (kvs_persistence_append_if_enabled(log, command, key, value) < 0) {
-		perror("Failed to append command log");
-		exit(EXIT_FAILURE);
-	}
-}
 #endif
+
+// 四个引擎共用的进程级命令日志。fd 为 -1 时，在线写入只更新内存。
+static kvs_persistence_t command_log = {.fd = -1};
 
 /* 当前只是统一封装 libc 分配器；它没有预分配内存块、空闲链表或对象复用机制。 */
 void *kvs_malloc(size_t size) {
@@ -93,6 +86,116 @@ enum {
 
 
 
+// 用非空命令名查找 command[] 中对应的枚举值，未命中返回 KVS_CMD_COUNT。
+// TCP 请求和日志回放使用同一份命令表。
+static int find_command(const char *name) {
+	for (int cmd = KVS_CMD_START; cmd < KVS_CMD_COUNT; ++cmd) {
+		if (strcmp(name, command[cmd]) == 0) return cmd;
+	}
+	return KVS_CMD_COUNT;
+}
+
+// 区分日志回放中的数据冲突、引擎失败和分发校验失败。
+enum kvs_write_result {
+	KVS_WRITE_OK = 0,
+	KVS_WRITE_ALREADY_EXISTS = 1,
+	KVS_WRITE_NOT_FOUND = 2,
+	KVS_WRITE_FAILED = -1,
+	KVS_WRITE_UNSUPPORTED = -2,
+	KVS_WRITE_MISSING_VALUE = -3,
+	KVS_WRITE_EXTRA_VALUE = -4,
+};
+
+// 用已识别的命令编号调用对应引擎。插入和修改须提供 value，删除时传 NULL。
+// 返回统一的结果供日志回放诊断使用。
+static enum kvs_write_result execute_write_command(int cmd, char *key, char *value) {
+#if ENABLE_ARRAY || ENABLE_RBTREE || ENABLE_HASH || ENABLE_SKIPTABLE
+	int result;
+	enum kvs_write_result conflict;
+	switch (cmd) {
+#if ENABLE_ARRAY
+	case KVS_CMD_SET:
+		if (!value) return KVS_WRITE_MISSING_VALUE;
+		result = kvs_array_set(&global_array, key, value);
+		conflict = KVS_WRITE_ALREADY_EXISTS;
+		break;
+	case KVS_CMD_MOD:
+		if (!value) return KVS_WRITE_MISSING_VALUE;
+		result = kvs_array_mod(&global_array, key, value);
+		conflict = KVS_WRITE_NOT_FOUND;
+		break;
+	case KVS_CMD_DEL:
+		if (value) return KVS_WRITE_EXTRA_VALUE;
+		result = kvs_array_del(&global_array, key);
+		conflict = KVS_WRITE_NOT_FOUND;
+		break;
+#endif
+#if ENABLE_RBTREE
+	case KVS_CMD_RSET:
+		if (!value) return KVS_WRITE_MISSING_VALUE;
+		result = kvs_rbtree_set(&global_rbtree, key, value);
+		conflict = KVS_WRITE_ALREADY_EXISTS;
+		break;
+	case KVS_CMD_RMOD:
+		if (!value) return KVS_WRITE_MISSING_VALUE;
+		result = kvs_rbtree_mod(&global_rbtree, key, value);
+		conflict = KVS_WRITE_NOT_FOUND;
+		break;
+	case KVS_CMD_RDEL:
+		if (value) return KVS_WRITE_EXTRA_VALUE;
+		result = kvs_rbtree_del(&global_rbtree, key);
+		conflict = KVS_WRITE_NOT_FOUND;
+		break;
+#endif
+#if ENABLE_HASH
+	case KVS_CMD_HSET:
+		if (!value) return KVS_WRITE_MISSING_VALUE;
+		result = kvs_hash_set(&global_hash, key, value);
+		conflict = KVS_WRITE_ALREADY_EXISTS;
+		break;
+	case KVS_CMD_HMOD:
+		if (!value) return KVS_WRITE_MISSING_VALUE;
+		result = kvs_hash_mod(&global_hash, key, value);
+		conflict = KVS_WRITE_NOT_FOUND;
+		break;
+	case KVS_CMD_HDEL:
+		if (value) return KVS_WRITE_EXTRA_VALUE;
+		result = kvs_hash_del(&global_hash, key);
+		// 哈希表的删除接口用 -1 表示未命中，其他负值才是执行失败。
+		if (result == -1) return KVS_WRITE_NOT_FOUND;
+		conflict = KVS_WRITE_NOT_FOUND;
+		break;
+#endif
+#if ENABLE_SKIPTABLE
+	case KVS_CMD_SSET:
+		if (!value) return KVS_WRITE_MISSING_VALUE;
+		result = kvs_skiptable_set(&global_skiptable, key, value);
+		conflict = KVS_WRITE_ALREADY_EXISTS;
+		break;
+	case KVS_CMD_SMOD:
+		if (!value) return KVS_WRITE_MISSING_VALUE;
+		result = kvs_skiptable_mod(&global_skiptable, key, value);
+		conflict = KVS_WRITE_NOT_FOUND;
+		break;
+	case KVS_CMD_SDEL:
+		if (value) return KVS_WRITE_EXTRA_VALUE;
+		result = kvs_skiptable_del(&global_skiptable, key);
+		conflict = KVS_WRITE_NOT_FOUND;
+		break;
+#endif
+	default:
+		return KVS_WRITE_UNSUPPORTED;
+	}
+	if (result < 0) return KVS_WRITE_FAILED;
+	return result > 0 ? conflict : KVS_WRITE_OK;
+#else
+	(void)cmd;
+	(void)key;
+	(void)value;
+	return KVS_WRITE_UNSUPPORTED;
+#endif
+}
+
 /* 预留的响应字符串表，目前没有被实际分发逻辑使用。 */
 const char *response[] = {
 
@@ -135,13 +238,8 @@ int kvs_split_token(char *msg, char *tokens[]) {
 int kvs_filter_protocol(char **tokens, int count, char *response) {
 
 	if (tokens[0] == NULL || count == 0 || response == NULL) return -1;
-
-	int cmd = KVS_CMD_START;
-	for (cmd = KVS_CMD_START;cmd < KVS_CMD_COUNT;cmd ++) {
-		if (strcmp(tokens[0], command[cmd]) == 0) {
-			break;
-		} 
-	}
+	//根据命令字符串找到对应的枚举变量
+	int cmd = find_command(tokens[0]);
 
 	int length = 0;
 	int ret = 0;
@@ -152,15 +250,15 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 	switch(cmd) {
 #if ENABLE_ARRAY
 	case KVS_CMD_SET:
-		ret = kvs_array_set(&global_array ,key, value);
+		ret = kvs_array_set(&global_array, key, value);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
-		} 
-		
+		}
 		break;
 	case KVS_CMD_GET: {
 		char *result = kvs_array_get(&global_array, key);
@@ -172,20 +270,22 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		break;
 	}
 	case KVS_CMD_DEL:
-		ret = kvs_array_del(&global_array ,key);
+		ret = kvs_array_del(&global_array, key);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
+		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, NULL);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
 		}
 		break;
 	case KVS_CMD_MOD:
-		ret = kvs_array_mod(&global_array ,key, value);
+		ret = kvs_array_mod(&global_array, key, value);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
+		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -203,15 +303,15 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 	// rbtree
 #if ENABLE_RBTREE
 	case KVS_CMD_RSET:
-		ret = kvs_rbtree_set(&global_rbtree ,key, value);
+		ret = kvs_rbtree_set(&global_rbtree, key, value);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
-		} 
-		
+		}
 		break;
 	case KVS_CMD_RGET: {
 		char *result = kvs_rbtree_get(&global_rbtree, key);
@@ -223,20 +323,22 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		break;
 	}
 	case KVS_CMD_RDEL:
-		ret = kvs_rbtree_del(&global_rbtree ,key);
+		ret = kvs_rbtree_del(&global_rbtree, key);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
+		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, NULL);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
 		}
 		break;
 	case KVS_CMD_RMOD:
-		ret = kvs_rbtree_mod(&global_rbtree ,key, value);
+		ret = kvs_rbtree_mod(&global_rbtree, key, value);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
+		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -254,16 +356,15 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 //skiptable
 #if ENABLE_SKIPTABLE
 	case KVS_CMD_SSET:
-		ret = kvs_skiptable_set(&global_skiptable ,key, value);
+		ret = kvs_skiptable_set(&global_skiptable, key, value);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			append_log_or_exit(&skiptable_log, command[KVS_CMD_SSET], key, value);
+			kvs_persistence_append(&command_log, command[cmd], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
 		}
-
 		break;
 	case KVS_CMD_SGET: {
 		char *result = kvs_skiptable_get(&global_skiptable, key);
@@ -275,22 +376,22 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		break;
 	}
 	case KVS_CMD_SDEL:
-		ret = kvs_skiptable_del(&global_skiptable ,key);
+		ret = kvs_skiptable_del(&global_skiptable, key);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			append_log_or_exit(&skiptable_log, command[KVS_CMD_SDEL], key, NULL);
+			kvs_persistence_append(&command_log, command[cmd], key, NULL);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
 		}
 		break;
 	case KVS_CMD_SMOD:
-		ret = kvs_skiptable_mod(&global_skiptable ,key, value);
+		ret = kvs_skiptable_mod(&global_skiptable, key, value);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			append_log_or_exit(&skiptable_log, command[KVS_CMD_SMOD], key, value);
+			kvs_persistence_append(&command_log, command[cmd], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -308,15 +409,15 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 
 #if ENABLE_HASH
 	case KVS_CMD_HSET:
-		ret = kvs_hash_set(&global_hash ,key, value);
+		ret = kvs_hash_set(&global_hash, key, value);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
-		} 
-		
+		}
 		break;
 	case KVS_CMD_HGET: {
 		char *result = kvs_hash_get(&global_hash, key);
@@ -328,20 +429,22 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		break;
 	}
 	case KVS_CMD_HDEL:
-		ret = kvs_hash_del(&global_hash ,key);
+		ret = kvs_hash_del(&global_hash, key);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
+		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, NULL);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
 		}
 		break;
 	case KVS_CMD_HMOD:
-		ret = kvs_hash_mod(&global_hash ,key, value);
+		ret = kvs_hash_mod(&global_hash, key, value);
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
- 		} else if (ret == 0) {
+		} else if (ret == 0) {
+			kvs_persistence_append(&command_log, command[cmd], key, value);
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -393,7 +496,8 @@ int kvs_protocol(char *msg, int length, char *response) {  //
 }
 
 
-/* 启动网络服务前分别创建四套独立的内存 KV 引擎。 */
+// 初始化各个已启用的引擎。成功返回 0；部分初始化失败时，调用方调用
+// dest_kvengine() 清理已创建的实例，再退出启动流程。
 int init_kvengine(void) {
 
 #if ENABLE_SKIPTABLE
@@ -402,23 +506,23 @@ int init_kvengine(void) {
 
 #if ENABLE_ARRAY
 	memset(&global_array, 0, sizeof(kvs_array_t));
-	kvs_array_create(&global_array);
+	if (kvs_array_create(&global_array) != 0) return -1;
 #endif
 
 #if ENABLE_RBTREE
 	memset(&global_rbtree, 0, sizeof(kvs_rbtree_t));
-	kvs_rbtree_create(&global_rbtree);
+	if (kvs_rbtree_create(&global_rbtree) != 0) return -1;
 #endif
 
 #if ENABLE_HASH
 	memset(&global_hash, 0, sizeof(kvs_hash_t));
-	kvs_hash_create(&global_hash);
+	if (kvs_hash_create(&global_hash) != 0) return -1;
 #endif
 
 	return 0;
 }
 
-/* 网络服务退出时释放各引擎资源；当前进程通常在无限事件循环中不会走到这里。 */
+// 释放已启用引擎的资源。启动中途失败或网络循环返回后都可调用。
 void dest_kvengine(void) {
 #if ENABLE_ARRAY
 	kvs_array_destory(&global_array);
@@ -437,36 +541,57 @@ void dest_kvengine(void) {
 
 
 
-#if ENABLE_SKIPTABLE
-// 严格按日志中的原始命令回放。直接调用引擎，避开会追加日志的协议分发路径。
-static const char *apply_skiptable_record(const char *name, char *key,
-                                          char *value, void *context) {
-	kvs_skiptable_t *table = context;
-	int result;
-	const char *conflict;
-	if (strcmp(name, command[KVS_CMD_SSET]) == 0) {
-		result = kvs_skiptable_set(table, key, value);
-		conflict = "SSET key already exists";
-	} else if (strcmp(name, command[KVS_CMD_SMOD]) == 0) {
-		result = kvs_skiptable_mod(table, key, value);
-		conflict = "SMOD key does not exist";
-	} else if (strcmp(name, command[KVS_CMD_SDEL]) == 0) {
-		result = kvs_skiptable_del(table, key);
-		conflict = "SDEL key does not exist";
-	} else {
-		return "unsupported skiptable command";
+// 处理解析器交付的一条记录。回放直接更新引擎，因此不会再次追加日志。
+// 成功返回 NULL，失败返回供解析器附上路径和行号的诊断说明。context 未使用。
+static const char *apply_command_record(const char *command, char *key,
+                                        char *value, void *context) {
+	(void)context;
+	//通过字符串找到对应的那个操作的枚举变量
+	int cmd = find_command(command);
+	if (cmd == KVS_CMD_COUNT) return "unknown command";
+
+	switch (execute_write_command(cmd, key, value)) {
+		case KVS_WRITE_OK:
+			return NULL;
+		case KVS_WRITE_ALREADY_EXISTS:
+			return "key already exists";
+		case KVS_WRITE_NOT_FOUND:
+			return "key does not exist";
+		case KVS_WRITE_UNSUPPORTED:
+			return "command is not enabled for replay";
+		case KVS_WRITE_MISSING_VALUE:
+			return "missing value";
+		case KVS_WRITE_EXTRA_VALUE:
+			return "too many fields";
+		default:
+			return "storage engine operation failed";
+		}
+}
+
+// 在引擎初始化后打开并回放 path 指向的共享日志。成功返回 0，并保留已加锁的
+// 原描述符供在线追加。失败返回 -1，调用方负责清理可能只回放了一部分的内存数据。
+static int restore_command_log(const char *path) {
+	if (kvs_persistence_open(&command_log, path) < 0) {
+		fprintf(stderr, "Failed to open command log '%s': %s\n", path, strerror(errno));
+		return -1;
 	}
 
-	if (result == 0) return NULL;
-	return result > 0 ? conflict : "skiptable operation failed";
+	// 读取器复制描述符来建立读取流。原描述符持锁，防止回放期间有其他实例追加。
+	enum kvs_log_result result = kvs_log_read_fd(
+		command_log.fd, path, apply_command_record, NULL);
+	// 即使 stdout 被重定向，也在开始监听之前显示已加载的记录。
+	fflush(stdout);
+	if (result == KVS_LOG_OK) return 0;
+	kvs_persistence_close(&command_log);
+	return -1;
 }
-#endif
 
-/* 初始化引擎并回放可选的跳表日志，全部成功后才开始监听。 */
+// 启动 KVStore，参数为监听端口和可选的命令日志路径。引擎初始化和日志回放
+// 全部成功后才开始监听，让客户端看到完整恢复后的状态。
 int main(int argc, char *argv[]) {
 
 	if (argc != 2 && argc != 3) {
-		fprintf(stderr, "Usage: %s <port> [skiptable-log]\n", argv[0]);
+		fprintf(stderr, "Usage: %s <port> [command-log]\n", argv[0]);
 		return EXIT_FAILURE;
 	}
 
@@ -474,30 +599,13 @@ int main(int argc, char *argv[]) {
 
 	if (init_kvengine() != 0) {
 		fprintf(stderr, "Failed to initialize KV engines\n");
-		return -1;
+		dest_kvengine();
+		return EXIT_FAILURE;
 	}
 	
-	
-	if (argc == 3) {
-#if ENABLE_SKIPTABLE
-		if (kvs_persistence_open(&skiptable_log, argv[2]) < 0) {
-			fprintf(stderr, "Failed to open skiptable log '%s': %s\n",
-				argv[2], strerror(errno));
-			dest_kvengine();
-			return EXIT_FAILURE;
-		}
-		enum kvs_log_result log_result = kvs_log_read_fd(
-			skiptable_log.fd, argv[2], apply_skiptable_record, &global_skiptable);
-		fflush(stdout);
-		if (log_result != KVS_LOG_OK) {
-			kvs_persistence_close(&skiptable_log);
-			dest_kvengine();
-			return EXIT_FAILURE;
-		}
-#else
-		fprintf(stderr, "Skiptable persistence requires ENABLE_SKIPTABLE\n");
+	if (argc == 3 && restore_command_log(argv[2]) < 0) {
+		dest_kvengine();
 		return EXIT_FAILURE;
-#endif
 	}
 
 #if (NETWORK_SELECT == NETWORK_REACTOR)
@@ -508,9 +616,8 @@ int main(int argc, char *argv[]) {
 	ntyco_start(port, kvs_protocol);
 #endif
 
-#if ENABLE_SKIPTABLE
-	if (skiptable_log.fd >= 0) kvs_persistence_close(&skiptable_log);
-#endif
+	//关闭已经打开的日志
+	if (command_log.fd >= 0) kvs_persistence_close(&command_log);
 	dest_kvengine();
 
 }

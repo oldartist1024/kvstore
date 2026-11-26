@@ -473,62 +473,60 @@ int kvs_rbtree_create(kvs_rbtree_t *inst) {
 	if (inst == NULL) return 1;
 
 	inst->nil = (rbtree_node*)kvs_malloc(sizeof(rbtree_node));
+	if (!inst->nil) return -1;
 	inst->nil->color = BLACK;
+	// 删除修复会读取哨兵的子节点颜色，把哨兵的链接初始化为自身。
+	inst->nil->left = inst->nil;
+	inst->nil->right = inst->nil;
+	inst->nil->parent = inst->nil;
 	inst->root = inst->nil;
 
 	return 0;
 
 }
 
-/*
- * 当前循环只在 root 为 NULL 时进入，而正常空树的 root 指向 nil。
- * 因此正常树中的数据节点不会由这个循环回收。
- */
+// 释放 rbtree_delete() 返回的已摘链节点及其持有的键值。
+static void free_kv_node(rbtree_node *node) {
+	kvs_free(node->key);
+	kvs_free(node->value);
+	kvs_free(node);
+}
+
 void kvs_rbtree_destory(kvs_rbtree_t *inst) {
+	if (!inst || !inst->nil) return;
+	while (inst->root != inst->nil) {
+		rbtree_node *node = rbtree_mini(inst, inst->root);
+		free_kv_node(rbtree_delete(inst, node));
+	}
+	kvs_free(inst->nil);
+	inst->nil = NULL;
+	inst->root = NULL;
+}
 
-	if (inst == NULL) return ;
+/* KV 插入封装：只有确实插入新节点才返回 0，供在线追加和严格回放判断。 */
+int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value) {
+	if (!inst || !key || !value) return -1;
+	if (rbtree_search(inst, key) != inst->nil) return 1;
 
-	rbtree_node *node = NULL;
-
-	while (!(node = inst->root)) {
-		
-		rbtree_node *mini = rbtree_mini(inst, node);
-		
-		rbtree_node *cur = rbtree_delete(inst, mini);
-		kvs_free(cur);
-		
+	rbtree_node *node = kvs_malloc(sizeof(rbtree_node));
+	if (!node) return -2;
+	node->key = kvs_malloc(strlen(key) + 1);
+	if (!node->key) {
+		kvs_free(node);
+		return -2;
+	}
+	node->value = kvs_malloc(strlen(value) + 1);
+	if (!node->value) {
+		kvs_free(node->key);
+		kvs_free(node);
+		return -2;
 	}
 
-	kvs_free(inst->nil);
-
-	return ;
-
-}
-
-
-/* KV 插入封装：复制字符串、创建节点，再交给红黑树算法插入。 */
-int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value) {
-
-	if (!inst || !key || !value) return -1;
-
-	rbtree_node *node = (rbtree_node*)kvs_malloc(sizeof(rbtree_node));
-		
-	node->key = kvs_malloc(strlen(key) + 1);
-	if (!node->key) return -2;
- 	memset(node->key, 0, strlen(key) + 1);
 	strcpy(node->key, key);
-	
-	node->value = kvs_malloc(strlen(value) + 1);
-	if (!node->value) return -2;
-	memset(node->value, 0, strlen(value) + 1);
 	strcpy(node->value, value);
-
-	/* rbtree_insert 遇到重复 key 时会直接 return，但这里没有接收插入结果，需留意重复插入时的节点泄漏。 */
 	rbtree_insert(inst, node);
-
 	return 0;
 }
-
 
 /* KV 查询封装：把 nil 哨兵转换为 NULL，命中时返回节点内部 value 指针。 */
 char* kvs_rbtree_get(kvs_rbtree_t *inst, char *key)  {
@@ -542,40 +540,27 @@ char* kvs_rbtree_get(kvs_rbtree_t *inst, char *key)  {
 	
 }
 
-/* KV 删除封装：查找节点、调用红黑树删除算法，再释放返回节点。当前未正确检查 nil 哨兵。 */
+/* 搜索未命中返回 nil。哨兵是树的一部分，不能交给删除算法。 */
 int kvs_rbtree_del(kvs_rbtree_t *inst, char *key) {
-
 	if (!inst || !key) return -1;
-
 	rbtree_node *node = rbtree_search(inst, key);
-	if (!node) return 1; // no exist
-	
-	/* 搜索未命中时返回的是 inst->nil 而不是 NULL；这里缺少 node == inst->nil 判断。 */
-	rbtree_node *cur = rbtree_delete(inst, node);
-	/* 当前只释放节点结构，没有释放 cur 所持有的 key/value 字符串。 */
-	free(cur);
+	if (node == inst->nil) return 1;
 
+	free_kv_node(rbtree_delete(inst, node));
 	return 0;
 }
 
 int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value) {
-
 	if (!inst || !key || !value) return -1;
-
 	rbtree_node *node = rbtree_search(inst, key);
-	if (!node) return 1; // no exist
 	if (node == inst->nil) return 1;
-	
+
+	char *kvalue = kvs_malloc(strlen(value) + 1);
+	if (!kvalue) return -2;
+	strcpy(kvalue, value);
 	kvs_free(node->value);
-
-	node->value = kvs_malloc(strlen(value) + 1);
-	if (!node->value) return -2;
-	
-	memset(node->value, 0, strlen(value) + 1);
-	strcpy(node->value, value);
-
+	node->value = kvalue;
 	return 0;
-
 }
 
 int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key) {

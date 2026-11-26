@@ -1,9 +1,6 @@
 // 把服务端已成功执行的写命令按文本行追加到日志。
 #define _GNU_SOURCE
 #include "kvs_persistence.h"
-
-#if ENABLE_SKIPTABLE
-
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -12,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// 将 buffer 中的 size 个字节全部写到已打开的 fd。成功返回 0，失败返回 -1 并设置 errno。
 // write() 可能只接收一部分字节。每次只推进已写入的长度，避免重写行首。
 // EINTR 表示本次调用在写入任何字节前被信号打断，可以重试剩余数据。
 static int write_full(int fd, const char *buffer, size_t size) {
@@ -60,10 +58,11 @@ int kvs_persistence_open(kvs_persistence_t *log, const char *path) {
     return 0;
 }
 
-int kvs_persistence_append(kvs_persistence_t *log, const char *command,
-                           const char *key, const char *value) {
-    // 先用 asprintf() 分配并组装整行，避免逐字段写入产生多次系统调用。
-    // write_full() 只借用缓冲区，写完或失败后都由这里释放。
+void kvs_persistence_append(kvs_persistence_t *log, const char *command,
+                            const char *key, const char *value) {
+    if (log->fd < 0) return;
+
+    // 先组装整行，避免逐字段写入。删除命令不带 value。
     char *line;
     int size;
     if (value) {
@@ -71,22 +70,20 @@ int kvs_persistence_append(kvs_persistence_t *log, const char *command,
     } else {
         size = asprintf(&line, "%s %s\r\n", command, key);
     }
-    if (size < 0) return -1;
+    if (size >= 0) {
+        int result = write_full(log->fd, line, (size_t)size);
+        int saved_errno = errno;
+        free(line);
+        if (result == 0) return;
+        errno = saved_errno;
+    }
 
-    int result = write_full(log->fd, line, (size_t)size);
-    free(line);
-    return result;
-}
-
-int kvs_persistence_append_if_enabled(kvs_persistence_t *log, const char *command,
-                                      const char *key, const char *value) {
-    if (log->fd < 0) return 0;
-    return kvs_persistence_append(log, command, key, value);
+    // 此时引擎已经更新。退出可避免客户端收到未记入日志的写入确认。
+    perror("Failed to append command log");
+    exit(EXIT_FAILURE);
 }
 
 void kvs_persistence_close(kvs_persistence_t *log) {
     close(log->fd);
     log->fd = -1;
 }
-
-#endif

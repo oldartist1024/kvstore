@@ -13,6 +13,7 @@ struct log_record {
     char *value;
 };
 
+// 解析一条已去掉 CRLF 的记录。成功填充 record 并返回 NULL，失败返回原因。
 // 用空字符替换行内的字段分隔符。字段指针借用同一个行缓冲区，
 // 只在下一次 getline() 或释放缓冲区之前有效。
 // strsep() 会保留空字段，因此可以发现连续空格，而不是把它们当成一个分隔符。
@@ -22,17 +23,12 @@ static const char *parse_record(char *line, struct log_record *record) {
     char *fields = line;
     record->command = strsep(&fields, " ");
     if (!*record->command) return "missing command";
-    int needs_value = strcmp(record->command, "SDEL") != 0;
-    if (needs_value && strcmp(record->command, "SSET") != 0 &&
-        strcmp(record->command, "SMOD") != 0) {
-        return "unknown command";
-    }
 
     record->key = strsep(&fields, " ");
     if (!record->key || !*record->key) return "missing key";
     record->value = strsep(&fields, " ");
-    if (needs_value && (!record->value || !*record->value)) return "missing value";
-    if (fields || (!needs_value && record->value)) return "too many fields";
+    if (fields) return "too many fields";
+    if (record->value && !*record->value) return "empty value";
     return NULL;
 }
 
@@ -68,14 +64,20 @@ enum kvs_log_result kvs_log_parse(FILE *input, const char *path,
         line[length - 2] = '\0';
         struct log_record record;
         const char *error = parse_record(line, &record);
-        // 只有格式正确的记录才交给引擎。应用失败时走同一条带行号的报错路径。
-        if (!error && handler) {
-            error = handler(record.command, record.key, record.value, context);
-        }
+        // 命令名和参数数量由回调检查。解析器只识别记录的字段结构。
         if (error) {
             fprintf(stderr, "%s:%zu: %s\n", path, number, error);
             result = KVS_LOG_ERROR;
             break;
+        }
+        //执行回调函数
+        if (handler) {
+            error = handler(record.command, record.key, record.value, context);
+            if (error) {
+                fprintf(stderr, "%s:%zu: %s %s\n", path, number, record.command, error);
+                result = KVS_LOG_ERROR;
+                break;
+            }
         }
 
         // 只打印成功处理的记录，便于核对实际加载的内容。

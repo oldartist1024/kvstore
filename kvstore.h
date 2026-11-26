@@ -67,8 +67,7 @@ typedef struct kvs_array_s {
 // 为调用方提供的 inst 分配固定容量的槽位。首次使用前将实例清零。
 // 成功返回 0，inst 为 NULL、已有 table 或分配失败时返回 -1。
 int kvs_array_create(kvs_array_t *inst);
-// 释放槽位数组。inst 为 NULL 时直接返回，实例本身仍由调用方管理。
-// 当前实现未释放仍在表中的键值，也不重置 table。
+// 释放仍在表中的键值和槽位数组。实例本身由调用方管理，可重新初始化。
 void kvs_array_destory(kvs_array_t *inst);
 
 // 向已初始化的 inst 插入 key 和 value 的副本。字符串参数均不可为 NULL。
@@ -78,10 +77,10 @@ int kvs_array_set(kvs_array_t *inst, char *key, char *value);
 // 调用方只读使用。替换或删除该键后，旧 value 指针失效。
 char* kvs_array_get(kvs_array_t *inst, char *key);
 // 删除 key 并释放键值。参数为 NULL 时返回 -1，成功返回 0。
-// 未命中返回扫描结束的下标，空表也返回 0。当前实现无法跳过中间空槽。
+// 未命中返回 1。
 int kvs_array_del(kvs_array_t *inst, char *key);
 // 用 value 的副本替换已有 key。成功返回 0，未找到返回正值，
-// 参数为 NULL 或分配失败返回负值。分配失败时原值已被释放。
+// 参数为 NULL 或分配失败返回负值。分配失败时保留原值。
 int kvs_array_mod(kvs_array_t *inst, char *key, char *value);
 // 检查 key 是否存在。存在返回 0，未找到返回 1，参数为 NULL 返回 -1。
 int kvs_array_exist(kvs_array_t *inst, char *key);
@@ -122,22 +121,20 @@ typedef struct _rbtree {
 typedef struct _rbtree kvs_rbtree_t;
 
 // 用黑色 nil 哨兵初始化调用方提供的 inst。成功返回 0，
-// inst 为 NULL 时返回 1。当前实现依赖哨兵分配成功。
+// inst 为 NULL 时返回 1，哨兵分配失败时返回负值。
 int kvs_rbtree_create(kvs_rbtree_t *inst);
-// 释放 nil 哨兵。inst 为 NULL 时直接返回，实例本身由调用方管理。
-// 当前销毁循环未能回收正常树中的数据节点。
+// 释放树节点及其键值和 nil 哨兵。实例本身由调用方管理。
 void kvs_rbtree_destory(kvs_rbtree_t *inst);
-// 复制 key 和 value，再尝试插入已初始化的 inst。参数为 NULL 返回 -1，
-// 字符串分配失败返回 -2。流程返回 0 时可能已插入，也可能因 key 已存在而保留原值。
+// 复制 key 和 value 并插入。成功返回 0，重复 key 返回 1。
+// 参数为 NULL 返回 -1，节点或字符串分配失败返回 -2。
 int kvs_rbtree_set(kvs_rbtree_t *inst, char *key, char *value);
 // 返回节点中借用的 value。未找到或参数为 NULL 时返回 NULL。
 // 调用方只读使用。替换或删除该键后，不再使用之前取得的指针。
 char* kvs_rbtree_get(kvs_rbtree_t *inst, char *key);
-// 删除已存在的 key，成功返回 0，参数为 NULL 返回 -1。
-// 调用前应确认 key 存在。当前删除封装未处理查找未命中时返回的 nil。
+// 删除 key 并释放节点持有的内存。成功返回 0，未找到返回 1，参数为 NULL 返回 -1。
 int kvs_rbtree_del(kvs_rbtree_t *inst, char *key);
 // 用 value 的副本替换已有 key。成功返回 0，未找到返回 1，
-// 参数为 NULL 或分配失败返回负值。分配失败时原值已被释放。
+// 参数为 NULL 或分配失败返回负值。分配失败时保留原值。
 int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value);
 // 检查 key 是否存在。存在返回 0，未找到返回 1，参数为 NULL 返回 -1。
 int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key);
@@ -179,20 +176,18 @@ typedef struct hashtable_s kvs_hash_t;
 
 
 // 为调用方提供的 hash 分配桶数组。成功返回 0，hash 为 NULL 或分配失败返回 -1。
-// 当前实现未显式初始化各桶的链表头。
 int kvs_hash_create(kvs_hash_t *hash);
-// 释放节点结构和桶数组。hash 为 NULL 时直接返回，实例本身由调用方管理。
-// 当前实现未释放节点中单独分配的键值。
+// 释放节点及其键值和桶数组。实例本身由调用方管理。
 void kvs_hash_destory(kvs_hash_t *hash);
 // 在已初始化的 hash 中插入 key 和 value 的副本。成功返回 0，
-// 重复 key 返回 1，参数为 NULL 返回 -1。当前实现依赖新节点分配成功。
+// 重复 key 返回 1，参数为 NULL 返回 -1，节点或字符串分配失败返回 -2。
 int kvs_hash_set(hashtable_t *hash, char *key, char *value);
 // 返回桶中节点持有的 value。未找到或参数为 NULL 时返回 NULL。
 // 调用方只读借用。替换或删除该键后，不再使用之前取得的指针。
 char * kvs_hash_get(kvs_hash_t *hash, char *key);
 // 用 value 的副本替换已有 key。value 必须是有效字符串。
-// 成功返回 0，未找到返回 1，hash 或 key 为 NULL 返回 -1，分配失败返回 -2。
-// 分配新值前会释放原值。
+// 成功返回 0，未找到返回 1，参数为 NULL 返回 -1，分配失败返回 -2。
+// 分配失败时保留原值。
 int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value);
 // 从哈希表移除 key。成功返回 0，未找到返回 -1，参数为 NULL 返回 -2。
 int kvs_hash_del(kvs_hash_t *hash, char *key);

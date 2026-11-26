@@ -33,11 +33,12 @@ static int _hash(char *key, int size) {
 
 	if (!key) return -1;
 
-	int sum = 0;
+	unsigned int sum = 0;
 	int i = 0;
 
 	while (key[i] != 0) {
-		sum += key[i];
+		// 普通文本 key 可以包含 UTF-8 字节，按无符号字节累加。
+		sum += (unsigned char)key[i];
 		i ++;
 	}
 
@@ -52,7 +53,10 @@ hashnode_t *_create_node(char *key, char *value) {
 	if (!node) return NULL;
 	
 	char *kcopy = kvs_malloc(strlen(key) + 1);
-	if (kcopy == NULL) return NULL;
+	if (kcopy == NULL) {
+		kvs_free(node);
+		return NULL;
+	}
 	memset(kcopy, 0, strlen(key) + 1);
 	strncpy(kcopy, key, strlen(key));
 
@@ -60,7 +64,8 @@ hashnode_t *_create_node(char *key, char *value) {
 
 	char *kvalue = kvs_malloc(strlen(value) + 1);
 	if (kvalue == NULL) { 
-		kvs_free(kvalue);
+		kvs_free(kcopy);
+		kvs_free(node);
 		return NULL;
 	}
 	memset(kvalue, 0, strlen(value) + 1);
@@ -74,13 +79,14 @@ hashnode_t *_create_node(char *key, char *value) {
 }
 
 
-/* 创建桶数组。注意当前 malloc 后没有将 nodes 数组清零，未初始化桶指针可能导致异常。 */
+/* 初始化空桶，确保在线写入和回放都从空链表开始。 */
 int kvs_hash_create(kvs_hash_t *hash) {
 
 	if (!hash) return -1;
 
 	hash->nodes = (hashnode_t**)kvs_malloc(sizeof(hashnode_t*) * MAX_TABLE_SIZE);
 	if (!hash->nodes) return -1;
+	memset(hash->nodes, 0, sizeof(hashnode_t*) * MAX_TABLE_SIZE);
 
 	hash->max_slots = MAX_TABLE_SIZE;
 	hash->count = 0; 
@@ -89,10 +95,10 @@ int kvs_hash_create(kvs_hash_t *hash) {
 }
 
 // 
-/* 遍历每个桶并释放链表节点。当前实现只释放节点结构，未释放节点内单独分配的 key/value。 */
+/* 释放每个节点拥有的键值，再释放节点和桶数组。 */
 void kvs_hash_destory(kvs_hash_t *hash) {
 
-	if (!hash) return;
+	if (!hash || !hash->nodes) return;
 
 	int i = 0;
 	for (i = 0;i < hash->max_slots;i ++) {
@@ -104,12 +110,15 @@ void kvs_hash_destory(kvs_hash_t *hash) {
 			node = node->next;
 			hash->nodes[i] = node;
 			
+			kvs_free(tmp->key);
+			kvs_free(tmp->value);
 			kvs_free(tmp);
 			
 		}
 	}
 
 	kvs_free(hash->nodes);
+	hash->nodes = NULL;
 	
 }
 
@@ -133,8 +142,8 @@ int kvs_hash_set(kvs_hash_t *hash, char *key, char *value) {
 	}
 
 
-	// 当前实现假定节点分配成功，随后会直接访问 new_node。
 	hashnode_t *new_node = _create_node(key, value);
+	if (!new_node) return -2;
 	// 先连到旧链表头，再更新桶头，原有节点仍可从桶中访问。
 	new_node->next = hash->nodes[idx];
 	hash->nodes[idx] = new_node;
@@ -169,7 +178,7 @@ char * kvs_hash_get(kvs_hash_t *hash, char *key) {
 
 int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value) {
 
-	if (!hash || !key) return -1;
+	if (!hash || !key || !value) return -1;
 
 	int idx = _hash(key, MAX_TABLE_SIZE);
 
@@ -188,16 +197,13 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value) {
 		return 1;
 	}
 
-	// node --> 
-	kvs_free(node->value);
-
 	char *kvalue = kvs_malloc(strlen(value) + 1);
 	if (kvalue == NULL) return -2;
 	memset(kvalue, 0, strlen(value) + 1);
 	strncpy(kvalue, value, strlen(value));
 
+	kvs_free(node->value);
 	node->value = kvalue;
-	
 	return 0;
 }
 
@@ -205,7 +211,7 @@ int kvs_hash_count(kvs_hash_t *hash) {
 	return hash->count;
 }
 
-/* 从冲突链表中摘除目标节点。注意删除桶首节点的分支没有释放其 key/value，存在内存泄漏。 */
+/* 从冲突链表中摘除目标节点并释放其键值。 */
 int kvs_hash_del(kvs_hash_t *hash, char *key) {
 	if (!hash || !key) return -2;
 
@@ -218,6 +224,8 @@ int kvs_hash_del(kvs_hash_t *hash, char *key) {
 		hashnode_t *tmp = head->next;
 		hash->nodes[idx] = tmp;
 		
+		kvs_free(head->key);
+		kvs_free(head->value);
 		kvs_free(head);
 		hash->count --;
 		

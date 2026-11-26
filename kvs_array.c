@@ -30,55 +30,38 @@ int kvs_array_create(kvs_array_t *inst) {
 }
 
 void kvs_array_destory(kvs_array_t *inst) {
-
-	if (!inst) return ;
-
-	if (inst->table) {
-		kvs_free(inst->table);
+	if (!inst || !inst->table) return;
+	for (int i = 0; i < inst->total; ++i) {
+		kvs_free(inst->table[i].key);
+		kvs_free(inst->table[i].value);
 	}
-
+	kvs_free(inst->table);
+	inst->table = NULL;
+	inst->total = 0;
 }
 
-
 int kvs_array_set(kvs_array_t *inst, char *key, char *value) {
+	if (!inst || !key || !value) return -1;
+	if (kvs_array_get(inst, key)) return 1;
 
-	if (inst == NULL || key == NULL || value == NULL) return -1;
-	if (inst->total == KVS_ARRAY_SIZE) return -1;
-
-	char *str = kvs_array_get(inst, key);
-	if (str) {
-		return 1; // 
-	}
+	int slot = 0;
+	while (slot < inst->total && inst->table[slot].key) ++slot;
+	if (slot == KVS_ARRAY_SIZE) return -1;
 
 	char *kcopy = kvs_malloc(strlen(key) + 1);
-	if (kcopy == NULL) return -2;
-	memset(kcopy, 0, strlen(key) + 1);
-	strncpy(kcopy, key, strlen(key));
-
+	if (!kcopy) return -2;
 	char *kvalue = kvs_malloc(strlen(value) + 1);
-	if (kvalue == NULL) return -2;
-	memset(kvalue, 0, strlen(value) + 1);
-	strncpy(kvalue, value, strlen(value));
-
-	int i = 0;
-	for (i = 0;i < inst->total;i ++) {
-		if (inst->table[i].key == NULL) {
-			
-			inst->table[i].key = kcopy;
-			inst->table[i].value = kvalue;
-			inst->total ++;
-			
-			return 0;
-		}
+	if (!kvalue) {
+		kvs_free(kcopy);
+		return -2;
 	}
 
-	if (i == inst->total && i < KVS_ARRAY_SIZE) {
-
-		inst->table[i].key = kcopy;
-		inst->table[i].value = kvalue;
-		inst->total ++;
-	}
-
+	strcpy(kcopy, key);
+	strcpy(kvalue, value);
+	inst->table[slot].key = kcopy;
+	inst->table[slot].value = kvalue;
+	// total 是扫描上界。复用中间空槽时，不能扩大已初始化的范围。
+	if (slot == inst->total) ++inst->total;
 	return 0;
 }
 
@@ -101,34 +84,25 @@ char* kvs_array_get(kvs_array_t *inst, char *key) {
 }
 
 
-// 删除中间项时保留空槽，后面的元素留在原位置。
+// 中间空槽留给后续插入复用，末尾空槽则从扫描范围中去掉。
 int kvs_array_del(kvs_array_t *inst, char *key) {
+	if (!inst || !key) return -1;
 
-	if (inst == NULL || key == NULL) return -1;
+	for (int i = 0; i < inst->total; ++i) {
+		kvs_array_item_t *item = &inst->table[i];
+		if (!item->key || strcmp(item->key, key) != 0) continue;
 
-	int i = 0;
-	for (i = 0;i < inst->total;i ++) {
-
-		if (strcmp(inst->table[i].key, key) == 0) {
-
-			kvs_free(inst->table[i].key);
-			inst->table[i].key = NULL;
-
-			kvs_free(inst->table[i].value);
-			inst->table[i].value = NULL;
-// error: > 1024
-			if (inst->total-1 == i) {
-				inst->total --;
-			}
-			
-
-			return 0;
+		kvs_free(item->key);
+		kvs_free(item->value);
+		item->key = NULL;
+		item->value = NULL;
+		while (inst->total > 0 && !inst->table[inst->total - 1].key) {
+			--inst->total;
 		}
+		return 0;
 	}
-
-	return i;
+	return 1;
 }
-
 
 int kvs_array_mod(kvs_array_t *inst, char *key, char *value) {
 
@@ -148,13 +122,12 @@ int kvs_array_mod(kvs_array_t *inst, char *key, char *value) {
 
 		if (strcmp(inst->table[i].key, key) == 0) {
 
-			kvs_free(inst->table[i].value);
-
 			char *kvalue = kvs_malloc(strlen(value) + 1);
 			if (kvalue == NULL) return -2;
 			memset(kvalue, 0, strlen(value) + 1);
 			strncpy(kvalue, value, strlen(value));
 
+			kvs_free(inst->table[i].value);
 			inst->table[i].value = kvalue;
 
 			return 0;
