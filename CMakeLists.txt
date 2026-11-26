@@ -21,6 +21,7 @@ target_include_directories(nty_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/NtyCo/co
 target_link_libraries(nty_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 
 add_executable(kvstore
+    main.c
     kvstore.c
     reactor.c
     proactor.c
