@@ -14,6 +14,7 @@
 #define __KV_STORE_H__
 
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -41,10 +42,36 @@
 /* 网络层与业务协议层之间的适配接口：网络层传入请求缓冲区，返回响应字节数。 */
 typedef int (*msg_handler)(char *msg, int length, char *response);
 
+// 将一条快照记录写入已打开的 fd。遍历函数传入引擎的 SET 类命令和借用的键值。
+// 返回 0 继续遍历，其他值立即停止并传回调用方。
+typedef int (*kvs_snapshot_append_fn)(int fd, const char *command,
+                                      const char *key, const char *value);
 
+// 检查键和值是否可用作快照的文本字段。可写入时返回 0，失败返回 -1 并设置 errno。
+static inline int kvs_snapshot_validate_entry(const char *key, const char *value) {
+    if (*key && *value && !strpbrk(key, " \t\r\n\v\f") && !strpbrk(value, " \t\r\n\v\f")) {
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+
+// 启动单线程 Reactor，handler 处理 TCP 请求。SIGQUIT 到达时生成全量快照。
 extern int reactor_start(unsigned short port, msg_handler handler);
 extern int proactor_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(unsigned short port, msg_handler handler);
+
+// 解析一条 TCP 请求并写入响应缓冲区，返回响应字节数。
+int kvs_protocol(char *msg, int length, char *response);
+// 创建已启用的存储引擎，成功返回 0。失败后调用 dest_kvengine() 清理。
+int init_kvengine(void);
+// 释放已启用的引擎资源，适用于初始化中途失败和服务退出。
+void dest_kvengine(void);
+// 应用一条日志记录，成功返回 NULL，失败返回供读取器展示的原因。
+const char *apply_command_record(const char *command, char *key, char *value, void *context);
+// 将当前引擎中的键值写到已打开的 fd，调用期间须暂停写请求。
+int dump_snapshot(int fd);
 
 
 
@@ -84,6 +111,10 @@ int kvs_array_del(kvs_array_t *inst, char *key);
 int kvs_array_mod(kvs_array_t *inst, char *key, char *value);
 // 检查 key 是否存在。存在返回 0，未找到返回 1，参数为 NULL 返回 -1。
 int kvs_array_exist(kvs_array_t *inst, char *key);
+// 扫描已使用的槽位范围，跳过删除留下的空槽，逐条以 SET 命令写到 fd。
+// 调用方提供已初始化的引擎、打开的 fd 和写入回调，遍历期间保持数据不变。
+// 成功返回 0，格式错误或回调失败时停止并返回错误。
+int kvs_array_foreach(const kvs_array_t *inst, int fd, kvs_snapshot_append_fn append);
 
 
 #endif
@@ -138,6 +169,10 @@ int kvs_rbtree_del(kvs_rbtree_t *inst, char *key);
 int kvs_rbtree_mod(kvs_rbtree_t *inst, char *key, char *value);
 // 检查 key 是否存在。存在返回 0，未找到返回 1，参数为 NULL 返回 -1。
 int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key);
+// 按键顺序遍历真实节点，逐条以 RSET 命令写到 fd。
+// 调用方提供已初始化的引擎、打开的 fd 和写入回调，遍历期间保持数据不变。
+// 成功返回 0，格式错误或回调失败时停止并返回错误。
+int kvs_rbtree_foreach(const kvs_rbtree_t *inst, int fd, kvs_snapshot_append_fn append);
 
 
 
@@ -193,6 +228,10 @@ int kvs_hash_mod(kvs_hash_t *hash, char *key, char *value);
 int kvs_hash_del(kvs_hash_t *hash, char *key);
 // 检查 key 是否存在。存在返回 0，未找到或参数为 NULL 返回 1。
 int kvs_hash_exist(kvs_hash_t *hash, char *key);
+// 遍历每个桶及其冲突链，逐条以 HSET 命令写到 fd。
+// 调用方提供已初始化的引擎、打开的 fd 和写入回调，遍历期间保持数据不变。
+// 成功返回 0，格式错误或回调失败时停止并返回错误。
+int kvs_hash_foreach(const kvs_hash_t *hash, int fd, kvs_snapshot_append_fn append);
 
 
 #endif
@@ -235,6 +274,10 @@ int kvs_skiptable_mod(kvs_skiptable_t *skiptable, char* key, char* value);
 int kvs_skiptable_del(kvs_skiptable_t *skiptable, char* key);
 // 检查 key 是否存在。存在返回 0，未找到或参数无效返回 1。
 int kvs_skiptable_exist(kvs_skiptable_t *skiptable, char* key);
+// 沿第 0 层按键顺序遍历，逐条以 SSET 命令写到 fd。
+// 调用方提供已初始化的引擎、打开的 fd 和写入回调，遍历期间保持数据不变。
+// 成功返回 0，格式错误或回调失败时停止并返回错误。
+int kvs_skiptable_foreach(const kvs_skiptable_t *skiptable, int fd, kvs_snapshot_append_fn append);
 
 
 # endif

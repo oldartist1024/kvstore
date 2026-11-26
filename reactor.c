@@ -21,9 +21,13 @@
 #include <sys/epoll.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <signal.h>
+#include <sys/signalfd.h>
 
 
 #include "server.h"
+#include "kvstore.h"
+#include "kvs_persistence.h"
 
 
 /* conn_list 以 fd 直接作为下标，因此 fd 必须小于 CONNECTION_SIZE；当前没有边界检查。 */
@@ -285,17 +289,39 @@ int r_init_server(unsigned short port) {
 
 }
 
-/*
- * Reactor 服务启动函数。创建 epoll 实例，注册多个监听 socket，
- * 然后在 epoll_wait 中循环等待事件并按 fd 找到对应回调。
- * 当前事件循环为单线程串行调度；没有线程池，也没有对 KV 引擎加锁。
+/* 启动单线程 Reactor。handler 处理 TCP 请求。SIGQUIT 到达时在事件循环中
+ * 直接保存快照，扫描期间不会分发其他请求。注册失败时返回 -1。
  */
 int reactor_start(unsigned short port, msg_handler handler) {
-
-	//unsigned short port = 2000;
 	kvs_handler = handler;
 
+	// 阻塞默认信号处理，再把 Ctrl+\ 产生的 SIGQUIT 变成可由 epoll 读取的事件。
+	sigset_t mask;
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGQUIT);
+	if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0) {
+		perror("sigprocmask");
+		return -1;
+	}
+
+	int snapshot_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+	if (snapshot_fd < 0) {
+		perror("signalfd");
+		return -1;
+	}
 	epfd = epoll_create(1);
+	if (epfd < 0) {
+		perror("epoll_create");
+		close(snapshot_fd);
+		return -1;
+	}
+	struct epoll_event snapshot_event = {.events = EPOLLIN, .data.fd = snapshot_fd};
+	if (epoll_ctl(epfd, EPOLL_CTL_ADD, snapshot_fd, &snapshot_event) < 0) {
+		perror("epoll_ctl for SIGQUIT");
+		close(epfd);
+		close(snapshot_fd);
+		return -1;
+	}
 
 	int i = 0;
 
@@ -315,11 +341,25 @@ int reactor_start(unsigned short port, msg_handler handler) {
 
 		struct epoll_event events[1024] = {0};
 		int nready = epoll_wait(epfd, events, 1024, -1);
+		if (nready < 0) {
+			if (errno == EINTR) continue;
+			perror("epoll_wait");
+			close(snapshot_fd);
+			close(epfd);
+			return -1;
+		}
 
 		int i = 0;
 		for (i = 0;i < nready;i ++) {
 
 			int connfd = events[i].data.fd;
+			if (connfd == snapshot_fd) {
+				// 信号描述符不是 socket，不能用它索引连接表。
+				struct signalfd_siginfo info;
+				ssize_t length = read(snapshot_fd, &info, sizeof(info));
+				if (length == sizeof(info)) save_snapshot();
+				continue;
+			}
 
 #if 0
 			if (events[i].events & EPOLLIN) {

@@ -1,6 +1,8 @@
-// 把服务端已成功执行的写命令按文本行追加到日志。
+// 管理数据目录、快照和增量日志。
 #define _GNU_SOURCE
 #include "kvs_persistence.h"
+#include "kvstore.h"
+#include "kvs_log_parse.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -58,11 +60,10 @@ int kvs_persistence_open(kvs_persistence_t *log, const char *path) {
     return 0;
 }
 
-void kvs_persistence_append(kvs_persistence_t *log, const char *command,
-                            const char *key, const char *value) {
-    if (log->fd < 0) return;
+int kvs_persistence_append(int fd, const char *command, const char *key, const char *value) {
+    if (fd < 0) return 0;
 
-    // 先组装整行，避免逐字段写入。删除命令不带 value。
+    // 两种文件统一按行写入。删除命令省略 value。
     char *line;
     int size;
     if (value) {
@@ -70,20 +71,88 @@ void kvs_persistence_append(kvs_persistence_t *log, const char *command,
     } else {
         size = asprintf(&line, "%s %s\r\n", command, key);
     }
-    if (size >= 0) {
-        int result = write_full(log->fd, line, (size_t)size);
-        int saved_errno = errno;
-        free(line);
-        if (result == 0) return;
-        errno = saved_errno;
-    }
+    if (size < 0) return -1;
 
-    // 此时引擎已经更新。退出可避免客户端收到未记入日志的写入确认。
-    perror("Failed to append command log");
-    exit(EXIT_FAILURE);
+    int result = write_full(fd, line, (size_t)size);
+    int saved_errno = errno;
+    free(line);
+    if (result < 0) errno = saved_errno;
+    return result;
 }
 
 void kvs_persistence_close(kvs_persistence_t *log) {
     close(log->fd);
     log->fd = -1;
+}
+
+#define KVS_DATA_DIR "/home/oldartist/kvstore-data"
+#define KVS_SNAPSHOT_PATH KVS_DATA_DIR "/snapshot.log"
+#define KVS_INCREMENTAL_PATH KVS_DATA_DIR "/incre.log"
+
+// 创建数据目录并取得进程运行期间的独占锁，成功返回目录 fd，失败设置 errno。
+// 目录锁覆盖快照和增量日志，避免两个实例同时操作这两个文件。
+int lock_data_directory(void) {
+	if (mkdir(KVS_DATA_DIR, 0700) < 0 && errno != EEXIST) return -1;
+	int fd = open(KVS_DATA_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) return -1;
+	if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+
+	int saved_errno = errno;
+	close(fd);
+	errno = saved_errno;
+	return -1;
+}
+
+// 先加载快照，再回放增量日志。不存在的文件会以空文件创建。
+int restore_data_files(void) {
+	//打开快照文件
+	int snapshot_fd = open(KVS_SNAPSHOT_PATH, O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+	if (snapshot_fd < 0) {
+		perror(KVS_SNAPSHOT_PATH);
+		return -1;
+	}
+	//加载快照文件
+	enum kvs_log_result result = kvs_log_read_fd(
+		snapshot_fd, KVS_SNAPSHOT_PATH, apply_command_record, NULL);
+	close(snapshot_fd);
+	fflush(stdout);
+	if (result != KVS_LOG_OK) return -1;
+
+	// 快照加载成功后回放增量。原日志 fd 继续留给在线写入。
+	if (kvs_persistence_open(&command_log, KVS_INCREMENTAL_PATH) < 0) {
+		perror(KVS_INCREMENTAL_PATH);
+		return -1;
+	}
+	result = kvs_log_read_fd(command_log.fd, KVS_INCREMENTAL_PATH, apply_command_record, NULL);
+	fflush(stdout);
+	if (result == KVS_LOG_OK) return 0;
+	kvs_persistence_close(&command_log);
+	return -1;
+}
+
+// 在 Reactor 收到信号时写全量快照。扫描期间事件循环暂停处理网络写请求。
+void save_snapshot(void) {
+	int snapshot_fd = open(KVS_SNAPSHOT_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (snapshot_fd < 0) {
+		perror(KVS_SNAPSHOT_PATH);
+		return;
+	}
+	//将所有引擎中的数据形成快照
+	if (dump_snapshot(snapshot_fd) < 0) {
+		perror(KVS_SNAPSHOT_PATH);
+		close(snapshot_fd);
+		return;
+	}
+	if (close(snapshot_fd) < 0) {
+		perror(KVS_SNAPSHOT_PATH);
+		return;
+	}
+
+	// 只在快照完整写出后清空增量文件。保留原 fd，后续按 O_APPEND 继续写入。
+	if (ftruncate(command_log.fd, 0) < 0) {
+		perror(KVS_INCREMENTAL_PATH);
+		return;
+	}
+	printf("Snapshot saved: %s\n", KVS_SNAPSHOT_PATH);
+	fflush(stdout);
 }

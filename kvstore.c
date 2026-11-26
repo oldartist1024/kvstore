@@ -1,5 +1,5 @@
 /*
- * 文件职责：KV 服务的业务入口与文本协议分发层。
+ * 文件职责：KV 服务的文本协议分发和存储引擎操作。
  *
  * 主流程：main -> 初始化四种 KV 引擎 -> 启动选定的网络模型；
  * 网络层收到字节后调用 kvs_protocol；kvs_protocol 分词并识别命令；
@@ -9,10 +9,7 @@
  * HSET/HGET/... 操作哈希表，SSET/SGET/... 操作跳表。四套引擎分别保存数据，不是同一份数据的三种索引。
  */
 
-#include <errno.h>
-
 #include "kvstore.h"
-#include "kvs_log_parse.h"
 #include "kvs_persistence.h"
 
 
@@ -34,7 +31,7 @@ extern kvs_skiptable_t global_skiptable;
 #endif
 
 // 四个引擎共用的进程级命令日志。fd 为 -1 时，在线写入只更新内存。
-static kvs_persistence_t command_log = {.fd = -1};
+kvs_persistence_t command_log = {.fd = -1};
 
 /* 当前只是统一封装 libc 分配器；它没有预分配内存块、空闲链表或对象复用机制。 */
 void *kvs_malloc(size_t size) {
@@ -254,7 +251,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, value);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
@@ -274,7 +272,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, NULL);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, NULL) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -285,7 +284,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, value);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -307,7 +307,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, value);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
@@ -327,7 +328,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, NULL);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, NULL) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -338,7 +340,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, value);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -360,7 +363,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, value);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
@@ -380,7 +384,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, NULL);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, NULL) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -391,7 +396,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, value);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -413,7 +419,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, value);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "EXIST\r\n");
@@ -433,7 +440,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, NULL);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, NULL) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -444,7 +452,8 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (ret < 0) {
 			length = sprintf(response, "ERROR\r\n");
 		} else if (ret == 0) {
-			kvs_persistence_append(&command_log, command[cmd], key, value);
+			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
+				goto append_failed;
 			length = sprintf(response, "OK\r\n");
 		} else {
 			length = sprintf(response, "NO EXIST\r\n");
@@ -465,6 +474,11 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 	}
 
 	return length;
+
+append_failed:
+	// 内存已经更新，追加失败时退出，避免向客户端确认这次写入。
+	perror("Failed to append command log");
+	exit(EXIT_FAILURE);
 }
 
 
@@ -543,7 +557,7 @@ void dest_kvengine(void) {
 
 // 处理解析器交付的一条记录。回放直接更新引擎，因此不会再次追加日志。
 // 成功返回 NULL，失败返回供解析器附上路径和行号的诊断说明。context 未使用。
-static const char *apply_command_record(const char *command, char *key,
+const char *apply_command_record(const char *command, char *key,
                                         char *value, void *context) {
 	(void)context;
 	//通过字符串找到对应的那个操作的枚举变量
@@ -568,58 +582,19 @@ static const char *apply_command_record(const char *command, char *key,
 		}
 }
 
-// 在引擎初始化后打开并回放 path 指向的共享日志。成功返回 0，并保留已加锁的
-// 原描述符供在线追加。失败返回 -1，调用方负责清理可能只回放了一部分的内存数据。
-static int restore_command_log(const char *path) {
-	if (kvs_persistence_open(&command_log, path) < 0) {
-		fprintf(stderr, "Failed to open command log '%s': %s\n", path, strerror(errno));
-		return -1;
-	}
-
-	// 读取器复制描述符来建立读取流。原描述符持锁，防止回放期间有其他实例追加。
-	enum kvs_log_result result = kvs_log_read_fd(
-		command_log.fd, path, apply_command_record, NULL);
-	// 即使 stdout 被重定向，也在开始监听之前显示已加载的记录。
-	fflush(stdout);
-	if (result == KVS_LOG_OK) return 0;
-	kvs_persistence_close(&command_log);
-	return -1;
-}
-
-// 启动 KVStore，参数为监听端口和可选的命令日志路径。引擎初始化和日志回放
-// 全部成功后才开始监听，让客户端看到完整恢复后的状态。
-int main(int argc, char *argv[]) {
-
-	if (argc != 2 && argc != 3) {
-		fprintf(stderr, "Usage: %s <port> [command-log]\n", argv[0]);
-		return EXIT_FAILURE;
-	}
-
-	int port = atoi(argv[1]);
-
-	if (init_kvengine() != 0) {
-		fprintf(stderr, "Failed to initialize KV engines\n");
-		dest_kvengine();
-		return EXIT_FAILURE;
-	}
-	
-	if (argc == 3 && restore_command_log(argv[2]) < 0) {
-		dest_kvengine();
-		return EXIT_FAILURE;
-	}
-
-#if (NETWORK_SELECT == NETWORK_REACTOR)
-	reactor_start(port, kvs_protocol);  //
-#elif (NETWORK_SELECT == NETWORK_PROACTOR)
-	proactor_start(port, kvs_protocol);
-#elif (NETWORK_SELECT == NETWORK_NTYCO)
-	ntyco_start(port, kvs_protocol);
+// 将四个已启用引擎的当前键值写到已打开的 fd。Reactor 调用期间不处理其他请求。
+int dump_snapshot(int fd) {
+#if ENABLE_ARRAY
+	if (kvs_array_foreach(&global_array, fd, kvs_persistence_append) != 0) return -1;
 #endif
-
-	//关闭已经打开的日志
-	if (command_log.fd >= 0) kvs_persistence_close(&command_log);
-	dest_kvengine();
-
+#if ENABLE_RBTREE
+	if (kvs_rbtree_foreach(&global_rbtree, fd, kvs_persistence_append) != 0) return -1;
+#endif
+#if ENABLE_HASH
+	if (kvs_hash_foreach(&global_hash, fd, kvs_persistence_append) != 0) return -1;
+#endif
+#if ENABLE_SKIPTABLE
+	if (kvs_skiptable_foreach(&global_skiptable, fd, kvs_persistence_append) != 0) return -1;
+#endif
+	return 0;
 }
-
-

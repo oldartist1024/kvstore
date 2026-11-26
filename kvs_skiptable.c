@@ -168,4 +168,14 @@ int kvs_skiptable_exist(kvs_skiptable_t *skiptable, char *key) {
     return kvs_skiptable_get(skiptable, key) ? 0 : 1;
 }
 
+int kvs_skiptable_foreach(const kvs_skiptable_t *skiptable, int fd, kvs_snapshot_append_fn append) {
+    // 第 0 层包含所有节点，沿高层访问会遗漏未出现在该层的键。
+    for (const Node *node = skiptable->header->forward[0]; node; node = node->forward[0]) {
+        if (kvs_snapshot_validate_entry(node->key, node->value) < 0) return -1;
+        int result = append(fd, "SSET", node->key, node->value);
+        if (result != 0) return result;
+    }
+    return 0;
+}
+
 #endif
