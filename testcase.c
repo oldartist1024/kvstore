@@ -7,63 +7,89 @@
  * 不是多客户端并发测试，也没有统计 P95、错误率或吞吐分布。
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 
 #define MAX_MSG_LENGTH		1024
 #define TIME_SUB_MS(tv1, tv2)  ((tv1.tv_sec - tv2.tv_sec) * 1000 + (tv1.tv_usec - tv2.tv_usec) / 1000)
 
 
-/* 发送一条测试命令。当前只调用一次 send，没有处理部分发送。 */
-int send_msg(int connfd, char *msg, int length) {
+// 测试程序只使用一条连接，缓冲读取可能在同一次接收中取得多条响应。
+static FILE *response_stream;
 
-	int res = send(connfd, msg, length, 0);
-	if (res < 0) {
-		perror("send");
-		exit(1);
+// 发送完整的测试数据。调用方负责附加命令行尾。
+static void send_msg(int connfd, const char *msg, size_t length) {
+	while (length > 0) {
+		ssize_t sent = send(connfd, msg, length, MSG_NOSIGNAL);
+		if (sent < 0 && errno == EINTR) continue;
+		if (sent <= 0) {
+			perror("send");
+			exit(1);
+		}
+		msg += sent;
+		length -= sent;
 	}
-	return res;
 }
 
-/* 接收一次响应。当前假设一次 recv 就能读到完整响应，未处理 TCP 字节流拆分。 */
-int recv_msg(int connfd, char *msg, int length) {
-
-	int res = recv(connfd, msg, length, 0);
-	if (res < 0) {
-		perror("recv");
+// 读取一行响应并比较，后续响应由同一个输入流保留。
+static void check_reply(const char *pattern, const char *casename, int verbose) {
+	char result[MAX_MSG_LENGTH];
+	if (!fgets(result, sizeof(result), response_stream)) {
+		fprintf(stderr, "==> FAILED -> %s, missing response\n", casename);
 		exit(1);
 	}
-	return res;
-
+	if (strcmp(result, pattern) != 0) {
+		fprintf(stderr, "==> FAILED -> %s, '%s' != '%s'\n", casename, result, pattern);
+		exit(1);
+	}
+	if (verbose) printf("==> PASS -> %s\n", casename);
 }
 
-
-
-
-/* 校验单条响应。性能测试省略逐条 PASS 输出，失败时仍打印具体命令。 */
+// 发送一条测试命令，在原有命令文本后统一补上行尾。
 static void check_response(int connfd, char *msg, char *pattern, char *casename, int verbose) {
-
-	if (!msg || !pattern || !casename) return ;
-
-	send_msg(connfd, msg, strlen(msg));
-
-	char result[MAX_MSG_LENGTH] = {0};
-	recv_msg(connfd, result, MAX_MSG_LENGTH);
-
-	if (strcmp(result, pattern) == 0) {
-		if (verbose) printf("==> PASS ->  %s\n", casename);
-	} else {
-		printf("==> FAILED -> %s, '%s' != '%s' \n", casename, result, pattern);
+	char request[MAX_MSG_LENGTH];
+	int length = snprintf(request, sizeof(request), "%s\r\n", msg);
+	if (length < 0 || length >= sizeof(request)) {
+		fprintf(stderr, "==> FAILED -> %s, request is too long\n", casename);
 		exit(1);
 	}
-
+	send_msg(connfd, request, length);
+	check_reply(pattern, casename, verbose);
 }
 
+// 一次提交十条 SSET，再依次读取响应，用 SGET 和 SDEL 验证及清理数据。
+static void batch_testcase(int connfd) {
+	char request[MAX_MSG_LENGTH];
+	size_t length = 0;
+	long pid = (long)getpid();
+	for (int i = 0; i < 10; ++i) {
+		int written = snprintf(request + length, sizeof(request) - length,
+		                       "SSET batch-%ld-%d %d\r\n", pid, i, i);
+		if (written < 0 || (size_t)written >= sizeof(request) - length) {
+			fprintf(stderr, "batch request is too long\n");
+			exit(1);
+		}
+		length += written;
+	}
+	send_msg(connfd, request, length);
+	for (int i = 0; i < 10; ++i) check_reply("OK\r\n", "batch SSET", 1);
 
+	for (int i = 0; i < 10; ++i) {
+		char expected[16];
+		snprintf(request, sizeof(request), "SGET batch-%ld-%d", pid, i);
+		snprintf(expected, sizeof(expected), "%d\r\n", i);
+		check_response(connfd, request, expected, "batch SGET", 1);
+
+		snprintf(request, sizeof(request), "SDEL batch-%ld-%d", pid, i);
+		check_response(connfd, request, "OK\r\n", "batch SDEL", 1);
+	}
+}
 
 void testcase(int connfd, char *msg, char *pattern, char *casename) {
 	check_response(connfd, msg, pattern, casename, 1);
@@ -296,7 +322,7 @@ void skiptable_testcase_3w(int connfd) {
 }
 
 // testcase 192.168.243.131  2000
-/* 参数：./testcase <server_ip> <port> <mode>；mode 选择不同引擎的测试集合。 */
+/* 参数：./testcase <server_ip> <port> <mode>；模式 6 运行批量用例。 */
 int main(int argc, char *argv[]) {
 
 	if (argc != 4) {
@@ -309,23 +335,33 @@ int main(int argc, char *argv[]) {
 	int mode = atoi(argv[3]);
 
 	int connfd = connect_tcpserver(ip, port);
+	if (connfd < 0) return EXIT_FAILURE;
+	response_stream = fdopen(connfd, "r");
+	if (!response_stream) {
+		perror("fdopen");
+		close(connfd);
+		return EXIT_FAILURE;
+	}
 
-	// if (mode == 0) {
-	// 	rbtree_testcase_1w(connfd);
-	// } else if (mode == 1) {
-	// 	rbtree_testcase_3w(connfd);
-	// } else if (mode == 2) {
-	// 	array_testcase_1w(connfd);
-	// } else if (mode == 3) {
-	// 	hash_testcase(connfd);
-	// } else if (mode == 4) {
-	// 	skiptable_testcase(connfd);
-	// } else if (mode == 5) {
-	// 	skiptable_testcase_3w(connfd);
-	// }
+	if (mode == 0) {
+		rbtree_testcase_1w(connfd);
+	} else if (mode == 1) {
+		rbtree_testcase_3w(connfd);
+	} else if (mode == 2) {
+		array_testcase_1w(connfd);
+	} else if (mode == 3) {
+		hash_testcase(connfd);
+	} else if (mode == 4) {
+		skiptable_testcase(connfd);
+	} else if (mode == 5) {
+		skiptable_testcase_3w(connfd);
+	}else if (mode == 6) {
+		batch_testcase(connfd);
+		fclose(response_stream);
+		return 0;
+	}
 
-	// testcase(connfd, "SSET teacher King", "OK\r\n", "SSET-b");
-	testcase(connfd, "SGET teacher", "King\r\n", "SGET-right");
+	fclose(response_stream);
 	return 0;
 	
 }

@@ -5,8 +5,7 @@
  * reader 协程循环 recv -> 调用 kvs_handler -> send。
  * 协程把“每个连接一段顺序代码”的写法保留下来，由 NtyCo 调度器负责协作式切换。
  *
- * NtyCo 本身不在压缩包中，nty_coroutine.h 和对应库需要额外提供。
- * 注意：当前把循环内局部变量 cli_fd 的地址传给新协程，地址会在下一轮被复用，存在参数生命周期问题。
+ * 每个客户端协程独立保留尚未收完的请求及当前响应。
  */
 
 #include "nty_coroutine.h"
@@ -14,38 +13,37 @@
 #include <arpa/inet.h>
 
 
-typedef int (*msg_handler)(char *msg, int length, char *response);
+#include "server.h"
 static msg_handler kvs_handler;
 
 
-/* 单个客户端连接的读协程：读取请求、执行 KV 协议处理、发送响应，直到连接关闭。 */
+// 接管监听协程传入的 fd。每次读取后处理完整行，再发送这一批响应。
 void server_reader(void *arg) {
 	int fd = *(int *)arg;
-	int ret = 0;
+	free(arg);
+	struct conn client = {0};
 
- 
 	while (1) {
-		
-		char buf[1024] = {0};
-		/* 协程库通常会把阻塞式 socket IO 封装成可让出 CPU 的操作。 */
-		ret = recv(fd, buf, 1024, 0);
-		if (ret > 0) {
-			
-			char response[1024] = {0};
-			int slength = kvs_handler(buf, ret, response);
+		int ret = recv(fd, client.rbuffer + client.rlength,
+		               sizeof(client.rbuffer) - client.rlength, 0);
+		if (ret < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+		if (ret <= 0) break;
+		client.rlength += ret;
+		if (kvs_stream_next(&client, kvs_handler) < 0) break;
 
-			ret = send(fd, response, slength, 0);
-			if (ret == -1) {
-				close(fd);
-				break;
-			}
-		} else if (ret == 0) {	// 对端正常关闭连接
-			close(fd);
-			break;
+		// 协程内循环发完整批响应，send 等待可写时由 NtyCo 让出执行。
+		int sent = 0;
+		while (sent < client.wlength) {
+			int ret = send(fd, client.wbuffer + sent,
+			               client.wlength - sent, MSG_NOSIGNAL);
+			if (ret < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+			if (ret <= 0) break;
+			sent += ret;
 		}
-		/* ret < 0 时当前没有错误处理，循环会继续尝试 recv。 */
-
+		if (sent < client.wlength) break;
+		client.wlength = 0;
 	}
+	close(fd);
 }
 
 
@@ -74,8 +72,19 @@ void server(void *arg) {
 		
 
 		nty_coroutine *read_co;
-		/* 注意：传入的是局部变量 cli_fd 的地址；若协程稍后才运行，该值可能已被覆盖。 */
-		nty_coroutine_create(&read_co, server_reader, &cli_fd);
+		if (cli_fd < 0) continue;
+
+		// 新协程接管参数，避免下一次 accept 覆盖 fd。
+		int *client_fd = malloc(sizeof(*client_fd));
+		if (!client_fd) {
+			close(cli_fd);
+			continue;
+		}
+		*client_fd = cli_fd;
+		if (nty_coroutine_create(&read_co, server_reader, client_fd) != 0) {
+			free(client_fd);
+			close(cli_fd);
+		}
 
 	}
 	
@@ -88,9 +97,7 @@ void server(void *arg) {
 /* 注册业务处理回调，创建监听协程并启动 NtyCo 调度器。 */
 int ntyco_start(unsigned short port, msg_handler handler) {
 
-	//int port = atoi(argv[1]);
 	kvs_handler = handler;
-
 	
 	nty_coroutine *co = NULL;
 	nty_coroutine_create(&co, server, &port);

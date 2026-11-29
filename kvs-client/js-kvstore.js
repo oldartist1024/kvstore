@@ -6,7 +6,7 @@ const net = require('net');
 const client = net.createConnection({ port: 2000, host: '192.168.243.131' }, () => {
   console.log('connect kvstore');
 
-  client.write('GET Teacher');
+  client.write('GET Teacher\r\n');
 });
 
 client.on('data', (data) => {

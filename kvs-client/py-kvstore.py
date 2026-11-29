@@ -11,7 +11,7 @@ def main():
     try:
         client_socket.connect(server_address)
 
-        message = "GET Teacher"
+        message = "GET Teacher\r\n"
         client_socket.sendall(message.encode())
 
         response = client_socket.recv(1024)

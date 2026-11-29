@@ -92,6 +92,28 @@ static int find_command(const char *name) {
 	return KVS_CMD_COUNT;
 }
 
+// 检查命令的字段数量（包含命令名）。SET/MOD 类需要三个字段，其余需要两个。
+// cmd 由 find_command() 获取，数量正确返回 1，否则返回 0。
+static int kvs_check_arguments(int cmd, int count) {
+	int expected_count = 2;
+	switch (cmd) {
+	case KVS_CMD_SET:
+	case KVS_CMD_MOD:
+
+	case KVS_CMD_RSET:
+	case KVS_CMD_RMOD:
+
+	case KVS_CMD_HSET:
+	case KVS_CMD_HMOD:
+	
+	case KVS_CMD_SSET:
+	case KVS_CMD_SMOD:
+		expected_count = 3;
+		break;
+	}
+	return count == expected_count;
+}
+
 // 区分日志回放中的数据冲突、引擎失败和分发校验失败。
 enum kvs_write_result {
 	KVS_WRITE_OK = 0,
@@ -202,7 +224,7 @@ const char *response[] = {
 /*
  * 将一条命令按空格切成 token，并把 token 指针写入 tokens。
  * 例如 "SET name King" -> ["SET", "name", "King"]。
- * strtok 会直接改写 msg 中的空格为 '\0'；它不是可重入接口，且这里没有检查 token 数组容量。
+ * strtok 会直接改写 msg 中的空格为 '\0'；超过 KVS_MAX_TOKENS 时返回 -1。
  */
 int kvs_split_token(char *msg, char *tokens[]) {
 
@@ -214,7 +236,8 @@ int kvs_split_token(char *msg, char *tokens[]) {
 	while (token != NULL) {
 		//printf("idx: %d, %s\n", idx, token);
 		
-		tokens[idx ++] = token;
+		if (idx == KVS_MAX_TOKENS) return -1;
+		tokens[idx++] = token;
 		token = strtok(NULL, " ");
 	}
 
@@ -230,13 +253,15 @@ int kvs_split_token(char *msg, char *tokens[]) {
 /*
  * 根据 tokens[0] 找到命令编号，再调用对应引擎的 set/get/del/mod/exist。
  * ret 的约定由各引擎函数决定，随后统一转换为 OK、EXIST、NO EXIST 或 ERROR 文本响应。
- * 注意：当前没有充分校验 count；例如 GET 缺少 key 时，tokens[1] 可能为空。
+ * 参数数量错误、未知命令或未启用的引擎返回 ERROR。
  */
 int kvs_filter_protocol(char **tokens, int count, char *response) {
 
 	if (tokens[0] == NULL || count == 0 || response == NULL) return -1;
 	//根据命令字符串找到对应的枚举变量
 	int cmd = find_command(tokens[0]);
+
+	if (!kvs_check_arguments(cmd, count)) return sprintf(response, "ERROR\r\n");
 
 	int length = 0;
 	int ret = 0;
@@ -263,7 +288,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (result == NULL) {
 			length = sprintf(response, "NO EXIST\r\n");
 		} else {
-			length = sprintf(response, "%s\r\n", result);
+			length = snprintf(response, BUFFER_LENGTH, "%s\r\n", result);
 		}
 		break;
 	}
@@ -319,7 +344,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (result == NULL) {
 			length = sprintf(response, "NO EXIST\r\n");
 		} else {
-			length = sprintf(response, "%s\r\n", result);
+			length = snprintf(response, BUFFER_LENGTH, "%s\r\n", result);
 		}
 		break;
 	}
@@ -375,7 +400,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (result == NULL) {
 			length = sprintf(response, "NO EXIST\r\n");
 		} else {
-			length = sprintf(response, "%s\r\n", result);
+			length = snprintf(response, BUFFER_LENGTH, "%s\r\n", result);
 		}
 		break;
 	}
@@ -431,7 +456,7 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		if (result == NULL) {
 			length = sprintf(response, "NO EXIST\r\n");
 		} else {
-			length = sprintf(response, "%s\r\n", result);
+			length = snprintf(response, BUFFER_LENGTH, "%s\r\n", result);
 		}
 		break;
 	}
@@ -468,11 +493,12 @@ int kvs_filter_protocol(char **tokens, int count, char *response) {
 		}
 		break;
 #endif
-	/* 未识别的命令会触发断言；当前没有返回统一的 UNKNOWN COMMAND 响应。 */
-	default: 
-		assert(0);
+	default:
+		return sprintf(response, "ERROR\r\n");
 	}
 
+	// 日志回放可能导入超出单条响应容量的值。
+	if (length < 0 || length >= BUFFER_LENGTH) return sprintf(response, "ERROR\r\n");
 	return length;
 
 append_failed:
@@ -502,7 +528,7 @@ int kvs_protocol(char *msg, int length, char *response) {  //
 	char *tokens[KVS_MAX_TOKENS] = {0};
 
 	int count = kvs_split_token(msg, tokens);
-	if (count == -1) return -1;
+	if (count == -1) return sprintf(response, "ERROR\r\n");
 
 	//memcpy(response, msg, length);
 

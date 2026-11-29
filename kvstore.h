@@ -27,12 +27,13 @@
 #define NETWORK_PROACTOR	1
 #define NETWORK_NTYCO		2
 
-#define NETWORK_SELECT		NETWORK_REACTOR
+#define NETWORK_SELECT		NETWORK_NTYCO
 
 
 
-/* 一条文本命令最多预留的 token 指针数；当前分词函数没有检查是否超过该上限。 */
+/* 一条文本命令最多预留的 token 指针数。 */
 #define KVS_MAX_TOKENS		128
+#define BUFFER_LENGTH 1024  /* 网络读写缓冲区的统一容量，单位为字节。 */
 
 #define ENABLE_ARRAY		1
 #define ENABLE_RBTREE		1
@@ -62,7 +63,8 @@ extern int reactor_start(unsigned short port, msg_handler handler);
 extern int proactor_start(unsigned short port, msg_handler handler);
 extern int ntyco_start(unsigned short port, msg_handler handler);
 
-// 解析一条 TCP 请求并写入响应缓冲区，返回响应字节数。
+// 解析一条完整命令并写入至少有 BUFFER_LENGTH 字节的缓冲区。
+// 返回响应字节数，空命令或无效缓冲区返回 -1。
 int kvs_protocol(char *msg, int length, char *response);
 // 创建已启用的存储引擎，成功返回 0。失败后调用 dest_kvengine() 清理。
 int init_kvengine(void);

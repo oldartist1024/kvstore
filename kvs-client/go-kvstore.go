@@ -17,7 +17,7 @@ func main() {
 	}
 	defer conn.Close()
 
-	message := "SET Teacher King"
+	message := "SET Teacher King\r\n"
 	_, err = conn.Write([]byte(message))
 	if err != nil {
 		fmt.Println("send failed: ", err)

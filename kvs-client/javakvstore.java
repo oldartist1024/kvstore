@@ -15,7 +15,7 @@ public class javakvstore {
             OutputStream outputStream = socket.getOutputStream();
             InputStream inputStream = socket.getInputStream();
 
-            String message = "SET T1 KING";
+            String message = "SET T1 KING\r\n";
             outputStream.write(message.getBytes());
 
             byte[] buffer = new byte[1024];

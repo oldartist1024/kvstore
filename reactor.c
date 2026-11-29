@@ -3,7 +3,7 @@
  *
  * Reactor 的核心是“等待 IO 就绪 -> 分发事件 -> 执行对应回调”：
  * 监听 socket 可读时执行 accept_cb；客户端 socket 可读时执行 recv_cb；
- * 业务层生成响应后切换为 EPOLLOUT，随后由 send_cb 发送，再切回 EPOLLIN。
+ * EPOLLIN 处理已收全的命令，EPOLLOUT 发送整理好的一批响应。
  *
  * 当前实现是单个 epoll 事件循环，没有创建工作线程；因此回调在该循环中依次执行。
  * 这不等于已经实现多线程锁，也不等于支持事务。代码保留了 HTTP/WebSocket 框架开关，
@@ -45,20 +45,10 @@ typedef int (*msg_handler)(char *msg, int length, char *response);
 
 static msg_handler kvs_handler;
 
-/* 将连接读缓冲区交给上层协议处理，并把返回的响应长度记录到写缓冲区长度。 */
+// 准备一批响应。返回 1 表示可发送，0 表示等待读取，-1 表示应关闭连接。
 int kvs_request(struct conn *c) {
-
-	c->wlength = kvs_handler(c->rbuffer, c->rlength, c->wbuffer);
-
+	return kvs_stream_next(c, kvs_handler);
 }
-
-/* 当前 KV 响应已经在 kvs_request 中生成；此回调暂时没有额外处理逻辑。 */
-int kvs_response(struct conn *c) {
-
-	
-
-}
-
 
 #endif
 
@@ -113,13 +103,12 @@ int event_register(int fd, int event) {
 	if (fd < 0) return -1;
 
 	conn_list[fd].fd = fd;
-	conn_list[fd].r_action.recv_callback = recv_cb;
+	conn_list[fd].recv_callback = recv_cb;
 	conn_list[fd].send_callback = send_cb;
 
 	memset(conn_list[fd].rbuffer, 0, BUFFER_LENGTH);
 	conn_list[fd].rlength = 0;
 
-	memset(conn_list[fd].wbuffer, 0, BUFFER_LENGTH);
 	conn_list[fd].wlength = 0;
 
 	set_event(fd, event, 1);
@@ -159,14 +148,19 @@ int accept_cb(int fd) {
 
 
 /*
- * 客户端 socket 的可读回调：recv 收到的数据，交给当前启用的协议处理器，
- * 然后把关注事件改为 EPOLLOUT，等待发送响应。
- * 注意：一次 recv 不一定对应一条完整业务命令；TCP 是字节流，当前代码未做粘包/拆包处理。
+ * 客户端 socket 的可读回调。KV 模式下保留未收全的命令，收到完整行后切到 EPOLLOUT。
  */
 int recv_cb(int fd) {
 
-	memset(conn_list[fd].rbuffer, 0, BUFFER_LENGTH );
-	int count = recv(fd, conn_list[fd].rbuffer, BUFFER_LENGTH, 0);
+	struct conn *c = &conn_list[fd];
+#if !ENABLE_KVSTORE
+	memset(c->rbuffer, 0, sizeof(c->rbuffer));
+	c->rlength = 0;
+#endif
+	int count = recv(fd, c->rbuffer + c->rlength,
+	                 sizeof(c->rbuffer) - c->rlength, MSG_DONTWAIT);
+	//以下错误处理
+	if (count < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
 	if (count == 0) { // disconnect
 		//printf("client disconnect: %d\n", fd);
 		close(fd);
@@ -183,8 +177,8 @@ int recv_cb(int fd) {
 		return 0;
 	}
 
-	
-	conn_list[fd].rlength = count;
+	//增加需要处理的字节数
+	c->rlength += count;
 	//printf("RECV: %s\n", conn_list[fd].rbuffer);
 
 #if 0 // echo
@@ -204,7 +198,10 @@ int recv_cb(int fd) {
 
 #elif ENABLE_KVSTORE
 
-	kvs_request(&conn_list[fd]);
+	int ready = kvs_request(c);
+	//错误处理
+	if (ready < 0) close(fd);
+	if (ready <= 0) return count;
 
 #endif
 
@@ -216,8 +213,7 @@ int recv_cb(int fd) {
 
 
 /*
- * 客户端 socket 的可写回调：发送业务层准备好的响应，然后重新关注 EPOLLIN。
- * 当前只调用一次 send，没有处理部分发送、EINTR/EAGAIN 等情况。
+ * 客户端 socket 的可写回调。续发当前批次，发完后切回 EPOLLIN。
  */
 int send_cb(int fd) {
 
@@ -228,10 +224,6 @@ int send_cb(int fd) {
 #elif ENABLE_WEBSOCKET
 
 	ws_response(&conn_list[fd]);
-
-#elif ENABLE_KVSTORE
-
-	kvs_response(&conn_list[fd]);
 
 #endif
 
@@ -254,10 +246,27 @@ int send_cb(int fd) {
 	}
 #else
 
-	if (conn_list[fd].wlength != 0) {
-		count = send(fd, conn_list[fd].wbuffer, conn_list[fd].wlength, 0);
+	struct conn *c = &conn_list[fd];
+	int sent = 0;
+	while (sent < c->wlength) {
+		count = send(fd, c->wbuffer + sent, c->wlength - sent,
+		             MSG_DONTWAIT | MSG_NOSIGNAL);
+		if (count < 0 && errno == EINTR) continue;
+		if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			// 暂时不可写时让出事件循环，只保留未发出的部分供下次续发。
+			c->wlength -= sent;
+			memmove(c->wbuffer, c->wbuffer + sent, c->wlength);
+			return sent;
+		}
+		if (count <= 0) {
+			close(fd);
+			return count;
+		}
+		sent += count;
 	}
-	
+
+	count = sent;
+	c->wlength = 0;
 	set_event(fd, EPOLLIN, 0);
 
 #endif
@@ -295,6 +304,7 @@ int r_init_server(unsigned short port) {
 int reactor_start(unsigned short port, msg_handler handler) {
 	kvs_handler = handler;
 
+	//快照信号的捕获
 	// 阻塞默认信号处理，再把 Ctrl+\ 产生的 SIGQUIT 变成可由 epoll 读取的事件。
 	sigset_t mask;
 	sigemptyset(&mask);
@@ -330,7 +340,7 @@ int reactor_start(unsigned short port, msg_handler handler) {
 		int sockfd = r_init_server(port + i);
 		
 		conn_list[sockfd].fd = sockfd;
-		conn_list[sockfd].r_action.recv_callback = accept_cb;
+		conn_list[sockfd].recv_callback = accept_cb;
 		
 		set_event(sockfd, EPOLLIN, 1);
 	}
@@ -371,7 +381,7 @@ int reactor_start(unsigned short port, msg_handler handler) {
 #else 
 			/* 默认采用水平触发（未设置 EPOLLET），按事件位分别分发读、写回调。 */
 			if (events[i].events & EPOLLIN) {
-				conn_list[connfd].r_action.recv_callback(connfd);
+				conn_list[connfd].recv_callback(connfd);
 			} 
 
 			if (events[i].events & EPOLLOUT) {

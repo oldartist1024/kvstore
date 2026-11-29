@@ -4,15 +4,15 @@
 
 #include "kvstore.h"
 #include "kvs_persistence.h"
-
+#define DEFAULT_PORT 28888
 // 启动 KVStore。接收监听端口，在固定数据目录恢复快照和增量后开始监听。
 int main(int argc, char *argv[]) {
-	if (argc != 2) {
-		fprintf(stderr, "Usage: %s <port>\n", argv[0]);
-		return EXIT_FAILURE;
-	}
-
-	int port = atoi(argv[1]);
+	// if (argc != 2) {
+	// 	fprintf(stderr, "Usage: %s <port>\n", argv[0]);
+	// 	return EXIT_FAILURE;
+	// }
+	// //端口的设置
+	// int port = atoi(argv[1]);
 	//打开并独占数据目录
 	int data_fd = lock_data_directory();
 	if (data_fd < 0) {
@@ -26,6 +26,7 @@ int main(int argc, char *argv[]) {
 		fprintf(stderr, "Failed to initialize KV engines\n");
 		goto cleanup;
 	}
+	//持久化数据恢复
 	if (restore_data_files() < 0) goto cleanup;
 
 	// 增量为空时，现有快照已是最终状态，无需再次扫描引擎。
@@ -38,11 +39,11 @@ int main(int argc, char *argv[]) {
 	if (log_info.st_size > 0) save_snapshot();
 
 #if (NETWORK_SELECT == NETWORK_REACTOR)
-	reactor_start(port, kvs_protocol);
+	reactor_start(DEFAULT_PORT, kvs_protocol);
 #elif (NETWORK_SELECT == NETWORK_PROACTOR)
-	proactor_start(port, kvs_protocol);
+	proactor_start(DEFAULT_PORT, kvs_protocol);
 #elif (NETWORK_SELECT == NETWORK_NTYCO)
-	ntyco_start(port, kvs_protocol);
+	ntyco_start(DEFAULT_PORT, kvs_protocol);
 #endif
 
 	status = EXIT_SUCCESS;

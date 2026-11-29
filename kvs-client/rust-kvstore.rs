@@ -9,7 +9,7 @@ fn main() -> io::Result<()> {
 
     let mut stream = TcpStream::connect(server_address)?;
 
-    stream.write_all(b"GET Teacher")?;
+    stream.write_all(b"GET Teacher\r\n")?;
 
     let mut buffer = [0; 1024];
     let bytes_read = stream.read(&mut buffer)?;
