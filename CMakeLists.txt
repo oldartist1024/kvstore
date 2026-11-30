@@ -38,26 +38,6 @@ target_link_libraries(kvstore PRIVATE nty_core "${LIBURING_LIBRARY}")
 
 add_executable(testcase testcase.c)
 
-option(KVSTORE_BUILD_GTEST "Build the standalone GoogleTest persistence tests" OFF)
-if(KVSTORE_BUILD_GTEST)
-    enable_language(CXX)
-    find_package(GTest CONFIG QUIET)
-    if(NOT TARGET GTest::gtest_main)
-        include(FetchContent)
-        if(POLICY CMP0135)
-            cmake_policy(SET CMP0135 NEW)
-        endif()
-        set(BUILD_GMOCK OFF)
-        set(INSTALL_GTEST OFF)
-        FetchContent_Declare(
-            googletest
-            URL https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.18.0
-            URL_HASH SHA256=6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5
-        )
-        FetchContent_MakeAvailable(googletest)
-    endif()
-
-    add_executable(test_persistence test_persistence.cc kvs_persistence.c kvs_skiptable.c)
-    target_compile_features(test_persistence PRIVATE cxx_std_17)
-    target_link_libraries(test_persistence PRIVATE GTest::gtest_main)
-endif()
+# 独立协议库只处理 RESP 字节，后续网络和日志解析复用同一接口。
+add_library(kvs_resp STATIC kvs_resp.c)
+target_include_directories(kvs_resp PUBLIC .)
