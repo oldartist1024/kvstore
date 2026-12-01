@@ -36,8 +36,12 @@ add_executable(kvstore
 target_include_directories(kvstore PRIVATE "${LIBURING_INCLUDE_DIR}")
 target_link_libraries(kvstore PRIVATE nty_core "${LIBURING_LIBRARY}")
 
-add_executable(testcase testcase.c)
+add_executable(testcase tests/testcase.c)
 
 # 独立协议库只处理 RESP 字节，后续网络和日志解析复用同一接口。
 add_library(kvs_resp STATIC kvs_resp.c)
 target_include_directories(kvs_resp PUBLIC .)
+
+# 服务端的网络请求与持久化统一复用 RESP 编解码。
+target_link_libraries(kvstore PRIVATE kvs_resp)
+target_link_libraries(testcase PRIVATE kvs_resp)

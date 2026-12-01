@@ -574,13 +574,12 @@ int kvs_rbtree_exist(kvs_rbtree_t *inst, char *key) {
 	return 0;
 }
 
-// 中序扫描子树并输出 RSET 记录。nil 是空子树，回调或字段校验失败时停止。
+// 中序扫描子树并输出 RSET 记录。nil 是空子树，回调失败时停止。
 static int visit_subtree(const rbtree_node *node, const rbtree_node *nil,
                          int fd, kvs_snapshot_append_fn append) {
 	if (node == nil) return 0;
 	int result = visit_subtree(node->left, nil, fd, append);
 	if (result != 0) return result;
-	if (kvs_snapshot_validate_entry(node->key, node->value) < 0) return -1;
 	result = append(fd, "RSET", node->key, node->value);
 	if (result != 0) return result;
 	return visit_subtree(node->right, nil, fd, append);

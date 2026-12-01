@@ -268,7 +268,6 @@ int kvs_hash_exist(kvs_hash_t *hash, char *key) {
 int kvs_hash_foreach(const kvs_hash_t *hash, int fd, kvs_snapshot_append_fn append) {
 	for (int i = 0; i < hash->max_slots; ++i) {
 		for (const hashnode_t *node = hash->nodes[i]; node; node = node->next) {
-			if (kvs_snapshot_validate_entry(node->key, node->value) < 0) return -1;
 			int result = append(fd, "HSET", node->key, node->value);
 			if (result != 0) return result;
 		}

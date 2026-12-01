@@ -3,6 +3,7 @@
 #include "kvs_persistence.h"
 #include "kvstore.h"
 #include "kvs_log_parse.h"
+#include "kvs_resp.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -63,19 +64,19 @@ int kvs_persistence_open(kvs_persistence_t *log, const char *path) {
 int kvs_persistence_append(int fd, const char *command, const char *key, const char *value) {
     if (fd < 0) return 0;
 
-    // 两种文件统一按行写入。删除命令省略 value。
-    char *line;
-    int size;
-    if (value) {
-        size = asprintf(&line, "%s %s %s\r\n", command, key, value);
-    } else {
-        size = asprintf(&line, "%s %s\r\n", command, key);
-    }
-    if (size < 0) return -1;
+    // 快照和增量日志使用同一种 RESP 命令编码；正文按长度写入，换行不再分隔记录。
+    kvs_resp_arg_t args[] = {
+        {command, strlen(command)},
+        {key, strlen(key)},
+        {value, value ? strlen(value) : 0}
+    };
+    char *record;
+    size_t size;
+    if (kvs_resp_encode_command(args, value ? 3 : 2, &record, &size) < 0) return -1;
 
-    int result = write_full(fd, line, (size_t)size);
+    int result = write_full(fd, record, size);
     int saved_errno = errno;
-    free(line);
+    free(record);
     if (result < 0) errno = saved_errno;
     return result;
 }

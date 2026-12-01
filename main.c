@@ -39,11 +39,11 @@ int main(int argc, char *argv[]) {
 	if (log_info.st_size > 0) save_snapshot();
 
 #if (NETWORK_SELECT == NETWORK_REACTOR)
-	reactor_start(DEFAULT_PORT, kvs_protocol);
+	reactor_start(DEFAULT_PORT, kvs_resp_protocol);
 #elif (NETWORK_SELECT == NETWORK_PROACTOR)
-	proactor_start(DEFAULT_PORT, kvs_protocol);
+	proactor_start(DEFAULT_PORT, kvs_resp_protocol);
 #elif (NETWORK_SELECT == NETWORK_NTYCO)
-	ntyco_start(DEFAULT_PORT, kvs_protocol);
+	ntyco_start(DEFAULT_PORT, kvs_resp_protocol);
 #endif
 
 	status = EXIT_SUCCESS;

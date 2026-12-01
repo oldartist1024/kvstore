@@ -17,24 +17,26 @@
 static msg_handler kvs_handler;
 
 
-// 接管监听协程传入的 fd。每次读取后处理完整行，再发送这一批响应。
+// 接管监听协程传入的 fd。每次读取后处理完整 RESP 命令，再发送这一批响应。
 void server_reader(void *arg) {
 	int fd = *(int *)arg;
 	free(arg);
 	struct conn client = {0};
 
 	while (1) {
-		int ret = recv(fd, client.rbuffer + client.rlength,
-		               sizeof(client.rbuffer) - client.rlength, 0);
+		if (client.rlength == SIZE_MAX ||
+		    reserve_buffer(&client.rbuffer, &client.rcapacity, client.rlength + 1) < 0) break;
+		ssize_t ret = recv(fd, client.rbuffer + client.rlength,
+		                   client.rcapacity - client.rlength, 0);
 		if (ret < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 		if (ret <= 0) break;
 		client.rlength += ret;
 		if (kvs_stream_next(&client, kvs_handler) < 0) break;
 
 		// 协程内循环发完整批响应，send 等待可写时由 NtyCo 让出执行。
-		int sent = 0;
+		size_t sent = 0;
 		while (sent < client.wlength) {
-			int ret = send(fd, client.wbuffer + sent,
+			ssize_t ret = send(fd, client.wbuffer + sent,
 			               client.wlength - sent, MSG_NOSIGNAL);
 			if (ret < 0 && (errno == EINTR || errno == EAGAIN)) continue;
 			if (ret <= 0) break;
@@ -42,7 +44,10 @@ void server_reader(void *arg) {
 		}
 		if (sent < client.wlength) break;
 		client.wlength = 0;
+		if (client.close_after_write) break;
 	}
+	free(client.rbuffer);
+	free(client.wbuffer);
 	close(fd);
 }
 

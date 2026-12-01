@@ -1,96 +1,98 @@
-// 逐行检查持久化日志，并打印解析出的原始命令和字段。
+// 读取 RESP2 持久化记录。文件分块读取，命令解析与网络入口复用同一协议函数。
 #define _DEFAULT_SOURCE
 
 #include "kvs_log_parse.h"
+#include "kvs_resp.h"
+
+#include <stdint.h>
 #include <stdlib.h>
-#include <sys/types.h>
-#include <unistd.h>
 #include <string.h>
+#include <unistd.h>
 
-struct log_record {
-    const char *command;
-    char *key;
-    char *value;
-};
-
-// 解析一条已去掉 CRLF 的记录。成功填充 record 并返回 NULL，失败返回原因。
-// 用空字符替换行内的字段分隔符。字段指针借用同一个行缓冲区，
-// 只在下一次 getline() 或释放缓冲区之前有效。
-// strsep() 会保留空字段，因此可以发现连续空格，而不是把它们当成一个分隔符。
-static const char *parse_record(char *line, struct log_record *record) {
-    if (strpbrk(line, "\t\r\v\f")) return "unexpected whitespace in record";
-
-    char *fields = line;
-    record->command = strsep(&fields, " ");
-    if (!*record->command) return "missing command";
-
-    record->key = strsep(&fields, " ");
-    if (!record->key || !*record->key) return "missing key";
-    record->value = strsep(&fields, " ");
-    if (fields) return "too many fields";
-    if (record->value && !*record->value) return "empty value";
-    return NULL;
-}
-
+// 顺序回放完整记录。缓冲区只保留尚未解析的尾部，容量随实际读入的数据增长。
+// 解析出的字段借用 buffer；引擎回调完成后才能移动它。源文件始终只读。
 enum kvs_log_result kvs_log_parse(FILE *input, const char *path,
                                   kvs_log_record_handler handler, void *context) {
-    // 初次读取时由 getline() 分配缓冲区，之后复用，容量不足时自动扩展。
-    char *line = NULL;
-    size_t capacity = 0;
+    size_t capacity = 4096;
+    char *buffer = malloc(capacity);
+    size_t length = 0;
     size_t number = 0;
-    ssize_t length;
     enum kvs_log_result result = KVS_LOG_OK;
+    if (!buffer) return KVS_LOG_ERROR;
 
-    while ((length = getline(&line, &capacity, input)) >= 0) {
-        ++number;
-        // 写入端以 CRLF 结束记录。缺少 LF 的末行可能是一次未写完的追加。
-        if (line[length - 1] != '\n') {
-            fprintf(stderr, "%s:%zu: incomplete final line ignored\n", path, number);
-            result = KVS_LOG_INCOMPLETE;
-            break;
-        }
-        if (length < 2 || line[length - 2] != '\r') {
-            fprintf(stderr, "%s:%zu: expected CRLF line ending\n", path, number);
-            result = KVS_LOG_ERROR;
-            break;
-        }
-        if (memchr(line, '\0', (size_t)length)) {
-            fprintf(stderr, "%s:%zu: unexpected NUL byte\n", path, number);
-            result = KVS_LOG_ERROR;
-            break;
-        }
-
-        // 将 CR 的位置改为字符串结尾，传给字段解析的内容就不含 CRLF。
-        line[length - 2] = '\0';
-        struct log_record record;
-        const char *error = parse_record(line, &record);
-        // 命令名和参数数量由回调检查。解析器只识别记录的字段结构。
-        if (error) {
-            fprintf(stderr, "%s:%zu: %s\n", path, number, error);
-            result = KVS_LOG_ERROR;
-            break;
-        }
-        //执行回调函数
-        if (handler) {
-            error = handler(record.command, record.key, record.value, context);
-            if (error) {
-                fprintf(stderr, "%s:%zu: %s %s\n", path, number, record.command, error);
+    for (;;) {
+        if (length == capacity) {
+            if (capacity > SIZE_MAX / 2) {
                 result = KVS_LOG_ERROR;
                 break;
             }
+            char *grown = realloc(buffer, capacity * 2);
+            if (!grown) {
+                result = KVS_LOG_ERROR;
+                break;
+            }
+            buffer = grown;
+            capacity *= 2;
+        }
+        size_t received = fread(buffer + length, 1, capacity - length, input);
+        length += received;
+        if (ferror(input)) {
+            perror(path);
+            result = KVS_LOG_ERROR;
+            break;
         }
 
-        // 只打印成功处理的记录，便于核对实际加载的内容。
-        printf("line %zu  command=%s  key=%s", number, record.command, record.key);
-        if (record.value) printf("  value=%s", record.value);
-        putchar('\n');
+        size_t offset = 0;
+        while (offset < length) {
+            kvs_resp_arg_t args[3];
+            size_t count, consumed;
+            kvs_resp_result_t parsed = kvs_resp_parse_command(
+                buffer + offset, length - offset, args, 3, &count, &consumed);
+            if (parsed == KVS_RESP_INCOMPLETE) break;
+            if (parsed == KVS_RESP_ERROR || count < 2) {
+                fprintf(stderr, "%s: record %zu: invalid RESP command\n", path, number + 1);
+                result = KVS_LOG_ERROR;
+                goto cleanup;
+            }
+
+            // 旧引擎使用 C 字符串。确认没有内嵌 NUL 后，复用每个字段末尾的 CR
+            // 放置字符串终止符；正文中的空格和换行保持原样，不需要复制整篇博客。
+            char *tokens[3] = {0};
+            for (size_t i = 0; i < count; ++i) {
+                if (memchr(args[i].data, '\0', args[i].length)) {
+                    fprintf(stderr, "%s: record %zu: embedded NUL is not supported\n",
+                            path, number + 1);
+                    result = KVS_LOG_ERROR;
+                    goto cleanup;
+                }
+                tokens[i] = buffer + (args[i].data - buffer);
+                tokens[i][args[i].length] = '\0';
+            }
+            const char *error = handler ? handler(tokens[0], tokens[1], tokens[2], context) : NULL;
+            if (error) {
+                fprintf(stderr, "%s: record %zu: %s\n", path, number + 1, error);
+                result = KVS_LOG_ERROR;
+                goto cleanup;
+            }
+            ++number;
+            // 按长度展示摘要，避免多行正文混入启动信息或打印整篇长文。
+            printf("%s: record %zu  command=%s  key_bytes=%zu  value_bytes=%zu\n",
+                   path, number, tokens[0], args[1].length, count == 3 ? args[2].length : 0);
+            offset += consumed;
+        }
+        length -= offset;
+        memmove(buffer, buffer + offset, length);
+        if (feof(input)) {
+            if (length) {
+                fprintf(stderr, "%s: record %zu: incomplete final record\n", path, number + 1);
+                result = KVS_LOG_INCOMPLETE;
+            }
+            break;
+        }
     }
 
-    if (ferror(input) || (length < 0 && !feof(input))) {
-        perror(path);
-        result = KVS_LOG_ERROR;
-    }
-    free(line);
+cleanup:
+    free(buffer);
     return result;
 }
 

@@ -154,7 +154,6 @@ int kvs_array_foreach(const kvs_array_t *inst, int fd, kvs_snapshot_append_fn ap
 	for (int i = 0; i < inst->total; ++i) {
 		const kvs_array_item_t *item = &inst->table[i];
 		if (!item->key) continue;
-		if (kvs_snapshot_validate_entry(item->key, item->value) < 0) return -1;
 		int result = append(fd, "SET", item->key, item->value);
 		if (result != 0) return result;
 	}

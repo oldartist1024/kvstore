@@ -121,11 +121,11 @@ static msg_handler kvs_handler;
 
 /*
  * io_uring 服务主循环：提交待处理 SQE -> 等待至少一个 CQE -> 批量取完成事件 -> 分发。
- * ACCEPT 为新连接投递 recv；READ 累积半行并解析整批命令，再投递 send；
+ * ACCEPT 为新连接投递 recv；READ 累积请求并解析完整 RESP 命令，再投递 send；
  * WRITE 续发剩余数据，发完后继续 recv。
- * port 指定监听端口，handler 处理去掉行尾的单条命令并生成响应。
+ * port 指定监听端口，handler 处理已解析的 RESP 参数并生成响应。
  * 每条连接同一时间只安排一个读或写，避免内核使用缓冲区时被业务覆盖。
- * 当前约定整批响应能够放入固定写缓冲区，启动或 IO 失败时清理并返回 -1。
+ * 缓冲区在对应 CQE 返回后才可扩容或释放，启动或 IO 失败时清理并返回 -1。
  */
 int proactor_start(unsigned short port, msg_handler handler) {
 
@@ -157,10 +157,15 @@ int proactor_start(unsigned short port, msg_handler handler) {
 	
 #endif
 
-	// 按 fd 独立保存半行和响应。static 使异步 IO 使用的缓冲区在整个服务期间有效。
+	// 按 fd 独立保存未处理请求和响应。static 使异步 IO 使用的缓冲区在整个服务期间有效。
 	// 本函数按单个服务实例使用，客户端 fd 必须小于 CONNECTION_SIZE。
 	static struct conn clients[CONNECTION_SIZE];
 	memset(clients, 0, sizeof(clients));
+	struct io_uring_sync_cancel_reg cancel = {
+		.flags = IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL,
+		.timeout = {.tv_sec = -1, .tv_nsec = -1},
+	};
+	int canceled;
 
 
 	while (1) {
@@ -206,7 +211,9 @@ int proactor_start(unsigned short port, msg_handler handler) {
 				struct conn *c = &clients[connfd];
 				memset(c, 0, sizeof(*c));
 				c->fd = connfd;
-				if (set_event_recv(&ring, connfd, c->rbuffer, BUFFER_LENGTH, 0) < 0)
+				if (reserve_buffer(&c->rbuffer, &c->rcapacity, BUFFER_LENGTH) < 0)
+					goto cleanup;
+				if (set_event_recv(&ring, connfd, c->rbuffer, c->rcapacity, 0) < 0)
 					goto cleanup;
 
 			} else if (result.event == EVENT_READ) {
@@ -216,23 +223,27 @@ int proactor_start(unsigned short port, msg_handler handler) {
 				int ready = 0;
 				if (ret > 0) {
 					c->rlength += ret;
-					// 一次处理全部完整行，把响应拼进 wbuffer，末尾半行留在 rbuffer。
-					// ready 为 1 表示有响应，0 表示等更多数据，-1 表示请求过长。
+					// 处理完整 RESP 请求并组织响应，末尾半条请求留在 rbuffer。
+					// ready 为 1 表示有响应，0 表示等更多数据，-1 表示处理失败。
 					ready = kvs_stream_next(c, kvs_handler);
 				}
 				// res 为 0 表示对端关闭。EINTR/EAGAIN 可重新投递，其他错误关闭连接。
 				if (ready < 0 || (ret <= 0 && ret != -EINTR && ret != -EAGAIN)) {
 					close(result.fd);
-					// 清除在用标记，统一清理时不再关闭这个 fd。
-					c->fd = 0;
+					free(c->rbuffer);
+					free(c->wbuffer);
+					memset(c, 0, sizeof(*c));
 				// 完整命令已执行，将整批响应交给异步 send。
 				} else if (ready > 0) {
 					if (set_event_send(&ring, result.fd, c->wbuffer, c->wlength, MSG_NOSIGNAL) < 0)
 						goto cleanup;
-				// 没有完整命令时，从现有半行末尾追加，接收长度限于剩余空间。
+				// 没有完整命令时，先保证空闲空间，再从未处理请求末尾追加。
 				} else {
+					if (c->rlength == SIZE_MAX ||
+					    reserve_buffer(&c->rbuffer, &c->rcapacity, c->rlength + 1) < 0)
+						goto cleanup;
 					if (set_event_recv(&ring, result.fd, c->rbuffer + c->rlength,
-					                   BUFFER_LENGTH - c->rlength, 0) < 0)
+					                   c->rcapacity - c->rlength, 0) < 0)
 						goto cleanup;
 				}
 
@@ -242,7 +253,9 @@ int proactor_start(unsigned short port, msg_handler handler) {
 				// res 是这次实际发送的字节数。可重试错误会保留原缓冲区再提交。
 				if (ret <= 0 && ret != -EINTR && ret != -EAGAIN) {
 					close(result.fd);
-					c->fd = 0;
+					free(c->rbuffer);
+					free(c->wbuffer);
+					memset(c, 0, sizeof(*c));
 					continue;
 				}
 				// 一次 send 可能只发出部分字节。CQE 返回后才可移动缓冲区，
@@ -255,9 +268,17 @@ int proactor_start(unsigned short port, msg_handler handler) {
 				if (c->wlength > 0) {
 					if (set_event_send(&ring, result.fd, c->wbuffer, c->wlength, MSG_NOSIGNAL) < 0)
 						goto cleanup;
+				} else if (c->close_after_write) {
+					close(result.fd);
+					free(c->rbuffer);
+					free(c->wbuffer);
+					memset(c, 0, sizeof(*c));
 				} else {
+					if (c->rlength == SIZE_MAX ||
+					    reserve_buffer(&c->rbuffer, &c->rcapacity, c->rlength + 1) < 0)
+						goto cleanup;
 					if (set_event_recv(&ring, result.fd, c->rbuffer + c->rlength,
-					                   BUFFER_LENGTH - c->rlength, 0) < 0)
+					                   c->rcapacity - c->rlength, 0) < 0)
 						goto cleanup;
 				}
 			}
@@ -268,11 +289,18 @@ int proactor_start(unsigned short port, msg_handler handler) {
 	}
 
 cleanup:
-	// 先退出 ring，再关闭仍在用的客户端和监听 socket。
-	// 缓冲区属于 static 连接表，清理时无需逐项释放。
+	// 动态缓冲区仍可能被已提交的 IO 引用，须同步取消后再退出 ring 并释放。
+	canceled = io_uring_register_sync_cancel(&ring, &cancel);
+	if (canceled < 0 && canceled != -ENOENT) {
+		errno = -canceled;
+		perror("cancel io_uring requests");
+		exit(EXIT_FAILURE);
+	}
 	io_uring_queue_exit(&ring);
 	for (int fd = 0; fd < CONNECTION_SIZE; ++fd) {
 		if (clients[fd].fd) close(fd);
+		free(clients[fd].rbuffer);
+		free(clients[fd].wbuffer);
 	}
 	close(sockfd);
 	return -1;

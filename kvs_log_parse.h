@@ -15,9 +15,9 @@ enum kvs_log_result {
 typedef const char *(*kvs_log_record_handler)(const char *command, char *key,
                                               char *value, void *context);
 
-// 从 input 的当前位置逐行解析 CRLF 日志。handler 成功后打印对应记录，
+// 从 input 的当前位置逐条解析 RESP2 日志。成功后打印记录序号和字段长度，
 // handler 为 NULL 时只解析和打印。context 原样传给 handler。
-// path 用于诊断。调用方负责关闭 input。回调失败时返回 KVS_LOG_ERROR。
+// path 用于诊断。调用方负责关闭 input。格式错误或回调失败返回 KVS_LOG_ERROR；末尾半条记录返回 KVS_LOG_INCOMPLETE。
 enum kvs_log_result kvs_log_parse(FILE *input, const char *path,
                                   kvs_log_record_handler handler, void *context);
 

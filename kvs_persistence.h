@@ -15,7 +15,7 @@ extern kvs_persistence_t command_log;
 // 失败返回 -1 并设置 errno，log 保持原样。
 int kvs_persistence_open(kvs_persistence_t *log, const char *path);
 
-// 向已打开的 fd 写入一条 CRLF 记录。删除命令的 value 传 NULL；fd 为负数时跳过。
+// 向已打开的 fd 写入一条 RESP2 命令记录。删除命令的 value 传 NULL；fd 为负数时跳过。
 // 完整写入或跳过返回 0。写失败返回 -1 并设置 errno，可能留下部分记录。
 // 文件的打开方式、同步和错误处理由调用方决定。
 int kvs_persistence_append(int fd, const char *command, const char *key, const char *value);

@@ -1,9 +1,9 @@
 /*
- * 文件职责：KV 服务的文本协议分发和存储引擎操作。
+ * 文件职责：KV 服务的 RESP 命令分发和存储引擎操作。
  *
  * 主流程：main -> 初始化四种 KV 引擎 -> 启动选定的网络模型；
- * 网络层收到字节后调用 kvs_protocol；kvs_protocol 分词并识别命令；
- * kvs_filter_protocol 再把命令分发给数组、红黑树、哈希表或跳表引擎。
+ * 网络层完成 RESP 分帧后调用 kvs_resp_protocol；
+ * execute_command 统一分发到数组、红黑树、哈希表或跳表引擎。
  *
  * 命令前缀约定：SET/GET/... 操作数组，RSET/RGET/... 操作红黑树，
  * HSET/HGET/... 操作哈希表，SSET/SGET/... 操作跳表。四套引擎分别保存数据，不是同一份数据的三种索引。
@@ -11,6 +11,7 @@
 
 #include "kvstore.h"
 #include "kvs_persistence.h"
+#include "kvs_resp.h"
 
 
 #if ENABLE_ARRAY
@@ -114,104 +115,156 @@ static int kvs_check_arguments(int cmd, int count) {
 	return count == expected_count;
 }
 
-// 区分日志回放中的数据冲突、引擎失败和分发校验失败。
-enum kvs_write_result {
-	KVS_WRITE_OK = 0,
-	KVS_WRITE_ALREADY_EXISTS = 1,
-	KVS_WRITE_NOT_FOUND = 2,
-	KVS_WRITE_FAILED = -1,
-	KVS_WRITE_UNSUPPORTED = -2,
-	KVS_WRITE_MISSING_VALUE = -3,
-	KVS_WRITE_EXTRA_VALUE = -4,
+// 表示命令执行状态，供网络响应和日志回放区分成功、数据冲突及执行失败。
+enum kvs_command_status {
+	KVS_COMMAND_OK = 0,
+	KVS_COMMAND_ALREADY_EXISTS = 1,
+	KVS_COMMAND_NOT_FOUND = 2,
+	KVS_COMMAND_FAILED = -1,
+	KVS_COMMAND_UNSUPPORTED = -2,
+	KVS_COMMAND_MISSING_VALUE = -3,
+	KVS_COMMAND_EXTRA_VALUE = -4,
 };
 
-// 用已识别的命令编号调用对应引擎。插入和修改须提供 value，删除时传 NULL。
-// 返回统一的结果供日志回放诊断使用。
-static enum kvs_write_result execute_write_command(int cmd, char *key, char *value) {
+enum kvs_command_type {
+	KVS_COMMAND_WRITE,
+	KVS_COMMAND_GET,
+	KVS_COMMAND_EXIST,
+};
+
+// value 借用引擎内存，调用方须在下一次修改或删除该键前完成响应编码。
+struct kvs_command_result {
+	enum kvs_command_status status;
+	enum kvs_command_type type;
+	const char *value;
+};
+
+// 按命令编号执行四个引擎的操作，返回业务结果；响应编码和在线日志由调用方处理。
+//统一使用该函数来操作底层的数据结构
+static struct kvs_command_result execute_command(int cmd, char *key, char *value) {
+	struct kvs_command_result reply = {.status = KVS_COMMAND_UNSUPPORTED, .type = KVS_COMMAND_WRITE};
+	// 日志回放也使用此入口，须检查是否缺少或多传了 value。
+	if (!kvs_check_arguments(cmd, value ? 3 : 2)) {
+		reply.status = value ? KVS_COMMAND_EXTRA_VALUE : KVS_COMMAND_MISSING_VALUE;
+		return reply;
+	}
 #if ENABLE_ARRAY || ENABLE_RBTREE || ENABLE_HASH || ENABLE_SKIPTABLE
 	int result;
-	enum kvs_write_result conflict;
+	enum kvs_command_status conflict;
 	switch (cmd) {
 #if ENABLE_ARRAY
+	case KVS_CMD_GET:
+		reply.type = KVS_COMMAND_GET;
+		reply.value = kvs_array_get(&global_array, key);
+		result = reply.value ? 0 : 1;
+		conflict = KVS_COMMAND_NOT_FOUND;
+		break;
+	case KVS_CMD_EXIST:
+		reply.type = KVS_COMMAND_EXIST;
+		result = kvs_array_exist(&global_array, key);
+		conflict = KVS_COMMAND_NOT_FOUND;
+		break;
 	case KVS_CMD_SET:
-		if (!value) return KVS_WRITE_MISSING_VALUE;
 		result = kvs_array_set(&global_array, key, value);
-		conflict = KVS_WRITE_ALREADY_EXISTS;
+		conflict = KVS_COMMAND_ALREADY_EXISTS;
 		break;
 	case KVS_CMD_MOD:
-		if (!value) return KVS_WRITE_MISSING_VALUE;
 		result = kvs_array_mod(&global_array, key, value);
-		conflict = KVS_WRITE_NOT_FOUND;
+		conflict = KVS_COMMAND_NOT_FOUND;
 		break;
 	case KVS_CMD_DEL:
-		if (value) return KVS_WRITE_EXTRA_VALUE;
 		result = kvs_array_del(&global_array, key);
-		conflict = KVS_WRITE_NOT_FOUND;
+		conflict = KVS_COMMAND_NOT_FOUND;
 		break;
 #endif
 #if ENABLE_RBTREE
+	case KVS_CMD_RGET:
+		reply.type = KVS_COMMAND_GET;
+		reply.value = kvs_rbtree_get(&global_rbtree, key);
+		result = reply.value ? 0 : 1;
+		conflict = KVS_COMMAND_NOT_FOUND;
+		break;
+	case KVS_CMD_REXIST:
+		reply.type = KVS_COMMAND_EXIST;
+		result = kvs_rbtree_exist(&global_rbtree, key);
+		conflict = KVS_COMMAND_NOT_FOUND;
+		break;
 	case KVS_CMD_RSET:
-		if (!value) return KVS_WRITE_MISSING_VALUE;
 		result = kvs_rbtree_set(&global_rbtree, key, value);
-		conflict = KVS_WRITE_ALREADY_EXISTS;
+		conflict = KVS_COMMAND_ALREADY_EXISTS;
 		break;
 	case KVS_CMD_RMOD:
-		if (!value) return KVS_WRITE_MISSING_VALUE;
 		result = kvs_rbtree_mod(&global_rbtree, key, value);
-		conflict = KVS_WRITE_NOT_FOUND;
+		conflict = KVS_COMMAND_NOT_FOUND;
 		break;
 	case KVS_CMD_RDEL:
-		if (value) return KVS_WRITE_EXTRA_VALUE;
 		result = kvs_rbtree_del(&global_rbtree, key);
-		conflict = KVS_WRITE_NOT_FOUND;
+		conflict = KVS_COMMAND_NOT_FOUND;
 		break;
 #endif
 #if ENABLE_HASH
+	case KVS_CMD_HGET:
+		reply.type = KVS_COMMAND_GET;
+		reply.value = kvs_hash_get(&global_hash, key);
+		result = reply.value ? 0 : 1;
+		conflict = KVS_COMMAND_NOT_FOUND;
+		break;
+	case KVS_CMD_HEXIST:
+		reply.type = KVS_COMMAND_EXIST;
+		result = kvs_hash_exist(&global_hash, key);
+		conflict = KVS_COMMAND_NOT_FOUND;
+		break;
 	case KVS_CMD_HSET:
-		if (!value) return KVS_WRITE_MISSING_VALUE;
 		result = kvs_hash_set(&global_hash, key, value);
-		conflict = KVS_WRITE_ALREADY_EXISTS;
+		conflict = KVS_COMMAND_ALREADY_EXISTS;
 		break;
 	case KVS_CMD_HMOD:
-		if (!value) return KVS_WRITE_MISSING_VALUE;
 		result = kvs_hash_mod(&global_hash, key, value);
-		conflict = KVS_WRITE_NOT_FOUND;
+		conflict = KVS_COMMAND_NOT_FOUND;
 		break;
 	case KVS_CMD_HDEL:
-		if (value) return KVS_WRITE_EXTRA_VALUE;
 		result = kvs_hash_del(&global_hash, key);
 		// 哈希表的删除接口用 -1 表示未命中，其他负值才是执行失败。
-		if (result == -1) return KVS_WRITE_NOT_FOUND;
-		conflict = KVS_WRITE_NOT_FOUND;
+		if (result == -1) result = 1;
+		conflict = KVS_COMMAND_NOT_FOUND;
 		break;
 #endif
 #if ENABLE_SKIPTABLE
+	case KVS_CMD_SGET:
+		reply.type = KVS_COMMAND_GET;
+		reply.value = kvs_skiptable_get(&global_skiptable, key);
+		result = reply.value ? 0 : 1;
+		conflict = KVS_COMMAND_NOT_FOUND;
+		break;
+	case KVS_CMD_SEXIST:
+		reply.type = KVS_COMMAND_EXIST;
+		result = kvs_skiptable_exist(&global_skiptable, key);
+		conflict = KVS_COMMAND_NOT_FOUND;
+		break;
 	case KVS_CMD_SSET:
-		if (!value) return KVS_WRITE_MISSING_VALUE;
 		result = kvs_skiptable_set(&global_skiptable, key, value);
-		conflict = KVS_WRITE_ALREADY_EXISTS;
+		conflict = KVS_COMMAND_ALREADY_EXISTS;
 		break;
 	case KVS_CMD_SMOD:
-		if (!value) return KVS_WRITE_MISSING_VALUE;
 		result = kvs_skiptable_mod(&global_skiptable, key, value);
-		conflict = KVS_WRITE_NOT_FOUND;
+		conflict = KVS_COMMAND_NOT_FOUND;
 		break;
 	case KVS_CMD_SDEL:
-		if (value) return KVS_WRITE_EXTRA_VALUE;
 		result = kvs_skiptable_del(&global_skiptable, key);
-		conflict = KVS_WRITE_NOT_FOUND;
+		conflict = KVS_COMMAND_NOT_FOUND;
 		break;
 #endif
 	default:
-		return KVS_WRITE_UNSUPPORTED;
+		return reply;
 	}
-	if (result < 0) return KVS_WRITE_FAILED;
-	return result > 0 ? conflict : KVS_WRITE_OK;
+	if (result < 0) reply.status = KVS_COMMAND_FAILED;
+	else reply.status = result > 0 ? conflict : KVS_COMMAND_OK;
+	return reply;
 #else
 	(void)cmd;
 	(void)key;
 	(void)value;
-	return KVS_WRITE_UNSUPPORTED;
+	return reply;
 #endif
 }
 
@@ -221,318 +274,51 @@ const char *response[] = {
 };
 
 
-/*
- * 将一条命令按空格切成 token，并把 token 指针写入 tokens。
- * 例如 "SET name King" -> ["SET", "name", "King"]。
- * strtok 会直接改写 msg 中的空格为 '\0'；超过 KVS_MAX_TOKENS 时返回 -1。
- */
-int kvs_split_token(char *msg, char *tokens[]) {
+// 执行 RESP 命令并编码响应，只有成功的写操作才追加日志。
+int kvs_resp_protocol(char **tokens, size_t count, char **output, size_t *length) {
+    *output = NULL;
+    *length = 0;
+    // 空命令没有命令名，须在访问 tokens[0] 前返回协议错误。
+    if (count == 0) return kvs_resp_encode_error("ERR empty command", output, length);
+    int cmd = find_command(tokens[0]);
+    // 未知命令或字段数量不符时直接拒绝，避免错误访问参数或调用引擎。
+    if (cmd == KVS_CMD_COUNT || !kvs_check_arguments(cmd, (int)count))
+        return kvs_resp_encode_error("ERR unknown command or wrong argument count", output, length);
 
-	if (msg == NULL || tokens == NULL) return -1;
-
-	int idx = 0;
-	char *token = strtok(msg, " ");
-	
-	while (token != NULL) {
-		//printf("idx: %d, %s\n", idx, token);
-		
-		if (idx == KVS_MAX_TOKENS) return -1;
-		tokens[idx++] = token;
-		token = strtok(NULL, " ");
-	}
-
-	return idx;
-}
-
-
-// SET Key Value
-// tokens[0] : SET
-// tokens[1] : Key
-// tokens[2] : Value
-
-/*
- * 根据 tokens[0] 找到命令编号，再调用对应引擎的 set/get/del/mod/exist。
- * ret 的约定由各引擎函数决定，随后统一转换为 OK、EXIST、NO EXIST 或 ERROR 文本响应。
- * 参数数量错误、未知命令或未启用的引擎返回 ERROR。
- */
-int kvs_filter_protocol(char **tokens, int count, char *response) {
-
-	if (tokens[0] == NULL || count == 0 || response == NULL) return -1;
-	//根据命令字符串找到对应的枚举变量
-	int cmd = find_command(tokens[0]);
-
-	if (!kvs_check_arguments(cmd, count)) return sprintf(response, "ERROR\r\n");
-
-	int length = 0;
-	int ret = 0;
-	char *key = tokens[1];
-	char *value = tokens[2];
-
-	/* 命令编号按引擎分段，分支中只做业务分发和响应格式化。 */
-	switch(cmd) {
-#if ENABLE_ARRAY
-	case KVS_CMD_SET:
-		ret = kvs_array_set(&global_array, key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_GET: {
-		char *result = kvs_array_get(&global_array, key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		} else {
-			length = snprintf(response, BUFFER_LENGTH, "%s\r\n", result);
-		}
-		break;
-	}
-	case KVS_CMD_DEL:
-		ret = kvs_array_del(&global_array, key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, NULL) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_MOD:
-		ret = kvs_array_mod(&global_array, key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_EXIST:
-		ret = kvs_array_exist(&global_array ,key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-#endif
-	// rbtree
-#if ENABLE_RBTREE
-	case KVS_CMD_RSET:
-		ret = kvs_rbtree_set(&global_rbtree, key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_RGET: {
-		char *result = kvs_rbtree_get(&global_rbtree, key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		} else {
-			length = snprintf(response, BUFFER_LENGTH, "%s\r\n", result);
-		}
-		break;
-	}
-	case KVS_CMD_RDEL:
-		ret = kvs_rbtree_del(&global_rbtree, key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, NULL) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_RMOD:
-		ret = kvs_rbtree_mod(&global_rbtree, key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_REXIST:
-		ret = kvs_rbtree_exist(&global_rbtree ,key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-#endif
-//skiptable
-#if ENABLE_SKIPTABLE
-	case KVS_CMD_SSET:
-		ret = kvs_skiptable_set(&global_skiptable, key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_SGET: {
-		char *result = kvs_skiptable_get(&global_skiptable, key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		} else {
-			length = snprintf(response, BUFFER_LENGTH, "%s\r\n", result);
-		}
-		break;
-	}
-	case KVS_CMD_SDEL:
-		ret = kvs_skiptable_del(&global_skiptable, key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, NULL) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_SMOD:
-		ret = kvs_skiptable_mod(&global_skiptable, key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_SEXIST:
-		ret = kvs_skiptable_exist(&global_skiptable ,key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-#endif
-
-#if ENABLE_HASH
-	case KVS_CMD_HSET:
-		ret = kvs_hash_set(&global_hash, key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_HGET: {
-		char *result = kvs_hash_get(&global_hash, key);
-		if (result == NULL) {
-			length = sprintf(response, "NO EXIST\r\n");
-		} else {
-			length = snprintf(response, BUFFER_LENGTH, "%s\r\n", result);
-		}
-		break;
-	}
-	case KVS_CMD_HDEL:
-		ret = kvs_hash_del(&global_hash, key);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, NULL) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_HMOD:
-		ret = kvs_hash_mod(&global_hash, key, value);
-		if (ret < 0) {
-			length = sprintf(response, "ERROR\r\n");
-		} else if (ret == 0) {
-			if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0)
-				goto append_failed;
-			length = sprintf(response, "OK\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-	case KVS_CMD_HEXIST:
-		ret = kvs_hash_exist(&global_hash ,key);
-		if (ret == 0) {
-			length = sprintf(response, "EXIST\r\n");
-		} else {
-			length = sprintf(response, "NO EXIST\r\n");
-		}
-		break;
-#endif
-	default:
-		return sprintf(response, "ERROR\r\n");
-	}
-
-	// 日志回放可能导入超出单条响应容量的值。
-	if (length < 0 || length >= BUFFER_LENGTH) return sprintf(response, "ERROR\r\n");
-	return length;
-
-append_failed:
-	// 内存已经更新，追加失败时退出，避免向客户端确认这次写入。
-	perror("Failed to append command log");
-	exit(EXIT_FAILURE);
-}
-
-
-/*
- * msg: request message
- * length: length of request message
- * response: need to send
- * @return : length of response
- */
-
-/* 网络层调用的统一协议入口：输入原始请求字节，输出响应文本长度。 */
-int kvs_protocol(char *msg, int length, char *response) {  //
-	
-// SET Key Value
-// GET Key
-// DEL Key
-	if (msg == NULL || length <= 0 || response == NULL) return -1;
-
-	//printf("recv %d : %s\n", length, msg);
-
-	char *tokens[KVS_MAX_TOKENS] = {0};
-
-	int count = kvs_split_token(msg, tokens);
-	if (count == -1) return sprintf(response, "ERROR\r\n");
-
-	//memcpy(response, msg, length);
-
-	return kvs_filter_protocol(tokens, count, response);
+    char *key = tokens[1];
+    char *value = count == 3 ? tokens[2] : NULL;
+    struct kvs_command_result result = execute_command(cmd, key, value);
+    // GET 的成功结果需要返回具体内容，不能与写命令一样只回复 OK。
+    if (result.type == KVS_COMMAND_GET) {
+        // 查询未命中返回 RESP null，用于区别键不存在和键对应的值为空字符串。
+        if (result.status == KVS_COMMAND_NOT_FOUND) return kvs_resp_encode_null(output, length);
+        // 查询成功时按字节长度编码 bulk string，值中的空格和换行不会成为分隔符。
+        if (result.status == KVS_COMMAND_OK)
+            return kvs_resp_encode_bulk(result.value, strlen(result.value), output, length);
+    }
+    // EXIST 的命中和未命中都是正常查询结果；其他失败状态留给后续错误分支处理。
+    if (result.type == KVS_COMMAND_EXIST &&
+        (result.status == KVS_COMMAND_OK || result.status == KVS_COMMAND_NOT_FOUND))
+        return kvs_resp_encode_simple(result.status == KVS_COMMAND_OK ? "EXIST" : "NO EXIST",
+                                      output, length);
+    // SET 遇到已有键属于业务冲突，返回错误，不追加日志。
+    if (result.status == KVS_COMMAND_ALREADY_EXISTS)
+        return kvs_resp_encode_error("ERR key already exists", output, length);
+    // GET 和 EXIST 的未命中已在上面返回；这里表示 MOD 或 DEL 的目标键不存在。
+    if (result.status == KVS_COMMAND_NOT_FOUND)
+        return kvs_resp_encode_error("ERR key does not exist", output, length);
+    // 命令名有效但对应引擎未启用时，执行入口没有可用分支，返回明确的错误。
+    if (result.status == KVS_COMMAND_UNSUPPORTED)
+        return kvs_resp_encode_error("ERR command is not enabled", output, length);
+    // 其余失败（如内存分配失败）统一返回操作错误，不能记录为成功写入。
+    if (result.status != KVS_COMMAND_OK)
+        return kvs_resp_encode_error("ERR storage operation failed", output, length);
+    // 只有成功的写命令会走到这里；内存已更新，若日志追加失败就退出，不能回复 OK。
+    if (kvs_persistence_append(command_log.fd, command[cmd], key, value) < 0) {
+        perror("Failed to append command log");
+        exit(EXIT_FAILURE);
+    }
+    return kvs_resp_encode_simple("OK", output, length);
 }
 
 
@@ -581,8 +367,9 @@ void dest_kvengine(void) {
 
 
 
-// 处理解析器交付的一条记录。回放直接更新引擎，因此不会再次追加日志。
-// 成功返回 NULL，失败返回供解析器附上路径和行号的诊断说明。context 未使用。
+// 处理解析器交付的一条记录。
+//对于日志回放直接更新引擎，因此不会再次追加日志。
+// 成功返回 NULL，失败返回供解析器附上路径和记录序号的诊断说明。context 未使用。
 const char *apply_command_record(const char *command, char *key,
                                         char *value, void *context) {
 	(void)context;
@@ -590,18 +377,20 @@ const char *apply_command_record(const char *command, char *key,
 	int cmd = find_command(command);
 	if (cmd == KVS_CMD_COUNT) return "unknown command";
 
-	switch (execute_write_command(cmd, key, value)) {
-		case KVS_WRITE_OK:
+	struct kvs_command_result result = execute_command(cmd, key, value);
+	if (result.type != KVS_COMMAND_WRITE) return "read command is not allowed in log";
+	switch (result.status) {
+		case KVS_COMMAND_OK:
 			return NULL;
-		case KVS_WRITE_ALREADY_EXISTS:
+		case KVS_COMMAND_ALREADY_EXISTS:
 			return "key already exists";
-		case KVS_WRITE_NOT_FOUND:
+		case KVS_COMMAND_NOT_FOUND:
 			return "key does not exist";
-		case KVS_WRITE_UNSUPPORTED:
+		case KVS_COMMAND_UNSUPPORTED:
 			return "command is not enabled for replay";
-		case KVS_WRITE_MISSING_VALUE:
+		case KVS_COMMAND_MISSING_VALUE:
 			return "missing value";
-		case KVS_WRITE_EXTRA_VALUE:
+		case KVS_COMMAND_EXTRA_VALUE:
 			return "too many fields";
 		default:
 			return "storage engine operation failed";
