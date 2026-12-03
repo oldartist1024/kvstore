@@ -29,14 +29,9 @@ int main(int argc, char *argv[]) {
 	//持久化数据恢复
 	if (restore_data_files() < 0) goto cleanup;
 
-	// 增量为空时，现有快照已是最终状态，无需再次扫描引擎。
-	struct stat log_info;
-	if (fstat(command_log.fd, &log_info) < 0) {
-		perror("Failed to stat incremental log");
-		goto cleanup;
-	}
-	//假设增量是非空的，则快照可能落后于增量，保存快照以便下次启动时直接加载。
-	if (log_info.st_size > 0) save_snapshot();
+	// 防止上一次关闭后没有进行快照保存
+	//恢复后整理快照，增量为空时由 save_snapshot() 直接跳过。
+	save_snapshot();
 
 #if (NETWORK_SELECT == NETWORK_REACTOR)
 	reactor_start(DEFAULT_PORT, kvs_resp_protocol);

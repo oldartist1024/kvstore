@@ -8,7 +8,7 @@
  * RESP 分帧与参数处理由共享函数完成，再调用启动时传入的 kvs_handler。
  *
  * 每条连接按“接收/处理 -> 发送 -> 接收”的顺序切换关注事件，发送期间不继续接收。
- * SIGQUIT 通过 signalfd 进入同一个事件循环，保存快照时不会并行执行网络请求。
+ * SIGINT/SIGTERM 通过 signalfd 进入事件循环，保存快照后优雅退出，由 main.c 清理资源。
  */
 
 #include <errno.h>
@@ -227,6 +227,10 @@ int send_cb(int fd) {
 int r_init_server(unsigned short port) {
 
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+	if (sockfd < 0) return -1;
+
+	int opt = 1;
+	setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
 	struct sockaddr_in servaddr;
 	servaddr.sin_family = AF_INET;
@@ -244,42 +248,40 @@ int r_init_server(unsigned short port) {
 
 }
 
-/* 启动单线程 Reactor：准备快照信号 fd、epoll 和连续 MAX_PORTS 个监听端口，再等待事件。
+/* 启动单线程 Reactor：准备停机信号 fd、epoll 和连续 MAX_PORTS 个监听端口，再等待事件。
  * port 是第一个端口，handler 执行已解析的 RESP 命令并编码响应。
  * 监听 fd 的可读回调是 accept_cb；客户端 fd 的读/写回调由 event_register 设置。
- * 正常运行持续循环；信号注册或事件等待等已检查的步骤失败时返回 -1。
- * SIGQUIT 在事件循环中调用 save_snapshot，扫描时不并行处理其他请求。
+ * 收到 SIGINT/SIGTERM 时保存全量快照并跳出循环正常返回；初始化或等待失败返回 -1。
  */
 int reactor_start(unsigned short port, msg_handler handler) {
 	kvs_handler = handler;
 
-	//快照信号的捕获
-	// 先阻塞默认处理，避免 Ctrl+\ 直接终止进程，再用 signalfd 将信号转为可读事件。
-	// 快照操作随后在普通回调流程执行，不需要在异步信号处理函数中做文件和内存操作。
+	// 阻塞 SIGINT/SIGTERM 默认动作并用 signalfd 转入事件循环，避免异步信号中断文件写入。
 	sigset_t mask;
 	sigemptyset(&mask);
-	sigaddset(&mask, SIGQUIT);
+	sigaddset(&mask, SIGINT);
+	sigaddset(&mask, SIGTERM);
 	if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0) {
 		perror("sigprocmask");
 		return -1;
 	}
 
-	int snapshot_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
-	if (snapshot_fd < 0) {
+	int signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+	if (signal_fd < 0) {
 		perror("signalfd");
 		return -1;
 	}
 	epfd = epoll_create(1);
 	if (epfd < 0) {
 		perror("epoll_create");
-		close(snapshot_fd);
+		close(signal_fd);
 		return -1;
 	}
-	struct epoll_event snapshot_event = {.events = EPOLLIN, .data.fd = snapshot_fd};
-	if (epoll_ctl(epfd, EPOLL_CTL_ADD, snapshot_fd, &snapshot_event) < 0) {
-		perror("epoll_ctl for SIGQUIT");
+	struct epoll_event signal_event = {.events = EPOLLIN, .data.fd = signal_fd};
+	if (epoll_ctl(epfd, EPOLL_CTL_ADD, signal_fd, &signal_event) < 0) {
+		perror("epoll_ctl for shutdown signals");
 		close(epfd);
-		close(snapshot_fd);
+		close(signal_fd);
 		return -1;
 	}
 
@@ -289,6 +291,10 @@ int reactor_start(unsigned short port, msg_handler handler) {
 	for (i = 0;i < MAX_PORTS;i ++) {
 		
 		int sockfd = r_init_server(port + i);
+		if (sockfd < 0 || sockfd >= CONNECTION_SIZE) {
+			if (sockfd >= 0) close(sockfd);
+			continue;
+		}
 		
 		conn_list[sockfd].fd = sockfd;
 		conn_list[sockfd].recv_callback = accept_cb;
@@ -298,17 +304,18 @@ int reactor_start(unsigned short port, msg_handler handler) {
 
 	gettimeofday(&begin, NULL);
 
-	while (1) { // mainloop
+	int running = 1;
+	int ret = 0;
+	while (running) { // mainloop
 
 		struct epoll_event events[1024] = {0};
-		// -1 表示没有就绪事件就等待；nready 是本次就绪的 fd 数量，不是命令数量。
-		int nready = epoll_wait(epfd, events, 1024, -1);
+		// 1000ms 超时唤醒，确保空闲期间也能定期检查自动快照触发条件。
+		int nready = epoll_wait(epfd, events, 1024, 1000);
 		if (nready < 0) {
 			if (errno == EINTR) continue;
 			perror("epoll_wait");
-			close(snapshot_fd);
-			close(epfd);
-			return -1;
+			ret = -1;
+			break;
 		}
 
 		int i = 0;
@@ -316,22 +323,18 @@ int reactor_start(unsigned short port, msg_handler handler) {
 
 			int connfd = events[i].data.fd;
 			// 信号事件单独处理；其余 fd 通过连接表中保存的回调分发。
-			if (connfd == snapshot_fd) {
+			if (connfd == signal_fd) {
 				// 信号描述符不是 socket，不能用它索引连接表。
 				struct signalfd_siginfo info;
-				ssize_t length = read(snapshot_fd, &info, sizeof(info));
-				if (length == sizeof(info)) save_snapshot();
+				ssize_t length = read(signal_fd, &info, sizeof(info));
+				if (length == sizeof(info) &&
+				    (info.ssi_signo == SIGINT || info.ssi_signo == SIGTERM)) {
+					save_snapshot();
+					running = 0;
+					break;
+				}
 				continue;
 			}
-
-#if 0
-			if (events[i].events & EPOLLIN) {
-				conn_list[connfd].r_action.recv_callback(connfd);
-			} else if (events[i].events & EPOLLOUT) {
-				conn_list[connfd].send_callback(connfd);
-			}
-
-#else 
 			/* 默认采用水平触发（未设置 EPOLLET），按事件位分别分发读、写回调。
 			 * 相同的 EPOLLIN 对监听 fd 调 accept_cb，对客户端 fd 调 recv_cb。
 			 */
@@ -342,12 +345,16 @@ int reactor_start(unsigned short port, msg_handler handler) {
 			if (events[i].events & EPOLLOUT) {
 				conn_list[connfd].send_callback(connfd);
 			}
-#endif
+				
 		}
 
+		if (running) kvs_persistence_cron_check();
 	}
-	
 
+	for (int fd = 0; fd < CONNECTION_SIZE; ++fd) {
+		if (conn_list[fd].recv_callback != NULL) close_connection(fd);
+	}
+	close(signal_fd);
+	close(epfd);
+	return ret;
 }
-
-

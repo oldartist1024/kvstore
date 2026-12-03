@@ -1,5 +1,4 @@
-// KVStore RESP2 客户端。交互输入支持引号和转义；-x 从 stdin 读取最后一个参数，
-// -pipe 将多行命令编码后一起发送。客户端只使用 Go 标准库。
+// KVStore RESP2 客户端与端到端测试套件，仅使用 Go 标准库。
 package main
 
 import (
@@ -15,245 +14,342 @@ import (
 	"strings"
 )
 
-// splitCommand 将终端输入变成参数；引号只用于分组，不会作为正文发给服务端。
-// 双引号和未加引号的内容支持 \n、\r、\t、\\、\"、\'、\xHH。
-// 单引号中只转义单引号和反斜杠。返回错误时不发送半条命令。
-func splitCommand(line string) ([]string, error) {
-	var args []string
-	var token strings.Builder
-	var quote byte
-	started := false
-	for i := 0; i < len(line); i++ {
-		ch := line[i]
-		if ch == '\\' {
-			if i+1 == len(line) {
-				return nil, errors.New("末尾的反斜杠缺少转义字符")
-			}
-			next := line[i+1]
-			if quote == '\'' && next != '\'' && next != '\\' {
-				token.WriteByte(ch)
-				started = true
-				continue
-			}
-			i++
-			switch next {
-			case 'n':
-				token.WriteByte('\n')
-			case 'r':
-				token.WriteByte('\r')
-			case 't':
-				token.WriteByte('\t')
-			case '\\', '\'', '"', ' ':
-				token.WriteByte(next)
-			case 'x':
-				if i+2 >= len(line) {
-					return nil, errors.New("\\x 后需要两个十六进制数字")
-				}
-				value, err := strconv.ParseUint(line[i+1:i+3], 16, 8)
-				if err != nil {
-					return nil, errors.New("无效的 \\xHH 转义")
-				}
-				token.WriteByte(byte(value))
-				i += 2
-			default:
-				return nil, fmt.Errorf("不支持的转义 \\%c", next)
-			}
-			started = true
-			continue
-		}
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-			} else {
-				token.WriteByte(ch)
-			}
-		} else if ch == '"' || ch == '\'' {
-			quote = ch
-			started = true
-		} else if ch == ' ' || ch == '\t' {
-			if started {
-				args = append(args, token.String())
-				token.Reset()
-				started = false
-			}
-		} else {
-			token.WriteByte(ch)
-			started = true
-		}
-	}
-	if quote != 0 {
-		return nil, errors.New("引号未闭合")
-	}
-	if started {
-		args = append(args, token.String())
-	}
-	return args, nil
+const (
+	defaultAddr       = "127.0.0.1:28888"
+	blogKey           = "blog_post"
+	minBlogSizeBytes  = 50 * 1024
+	pipelineBatchSize = 10
+	crlf              = "\r\n"
+	maxBulkSize       = int(^uint(0)>>1) - 2
+)
+
+// ReplyType 表示 RESP2 响应的类型前缀字节。
+type ReplyType byte
+
+const (
+	ReplySimpleString ReplyType = '+'
+	ReplyError        ReplyType = '-'
+	ReplyBulkString   ReplyType = '$'
+)
+
+// Reply 表示一条完整的 RESP2 响应。IsNull 为 true 时代表 $-1\r\n 空响应。
+type Reply struct {
+	Type   ReplyType
+	Value  string
+	IsNull bool
 }
 
-// encodeCommand 按 UTF-8 字节数编码参数，正文里的 CR/LF 和协议符号原样保留。
-// Go string 可以保存任意字节，但本阶段服务端引擎明确拒绝嵌入 NUL。
-func encodeCommand(args []string) []byte {
-	var output bytes.Buffer
-	fmt.Fprintf(&output, "*%d\r\n", len(args))
+// Client 封装基于 bufio.Reader 和 bufio.Writer 的 RESP2 协议客户端。
+type Client struct {
+	conn   net.Conn
+	reader *bufio.Reader
+	writer *bufio.Writer
+}
+
+// Dial 建立到 KVStore 服务端的 TCP 连接并返回客户端实例。
+func Dial(addr string) (*Client, error) {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		conn:   conn,
+		reader: bufio.NewReader(conn),
+		writer: bufio.NewWriter(conn),
+	}, nil
+}
+
+// NewClient 基于任意读写流构造 RESP2 客户端，便于单元测试复用。
+func NewClient(r io.Reader, w io.Writer) *Client {
+	return &Client{
+		reader: bufio.NewReader(r),
+		writer: bufio.NewWriter(w),
+	}
+}
+
+// Close 关闭底层 TCP 连接。
+func (c *Client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+// EncodeCommand 严格按照 RESP2 协议编码命令参数，使用 UTF-8 字节长度计算。
+func EncodeCommand(args ...string) []byte {
+	var buf bytes.Buffer
+	buf.WriteByte('*')
+	buf.WriteString(strconv.Itoa(len(args)))
+	buf.WriteString(crlf)
 	for i, arg := range args {
 		if i == 0 {
 			arg = strings.ToUpper(arg)
 		}
-		fmt.Fprintf(&output, "$%d\r\n", len(arg))
-		output.WriteString(arg)
-		output.WriteString("\r\n")
+		buf.WriteByte('$')
+		buf.WriteString(strconv.Itoa(len(arg)))
+		buf.WriteString(crlf)
+		buf.WriteString(arg)
+		buf.WriteString(crlf)
 	}
-	return output.Bytes()
+	return buf.Bytes()
 }
 
-// readResponse 读取并展示一条完整响应，保留连接里后续响应供下一次调用。
-// bulk 正文严格按长度读取，不能用 ReadString('\n') 读取正文或假设一次 Read 就够。
-// 服务端 -ERR 作为业务结果展示；网络中断或协议损坏才返回 error。
-func readResponse(input *bufio.Reader, output io.Writer) error {
-	kind, err := input.ReadByte()
+// WriteCommand 将一条编码后的 RESP2 命令写入发送缓冲区，不立即 Flush，用于 Pipeline。
+func (c *Client) WriteCommand(args ...string) error {
+	if len(args) == 0 {
+		return errors.New("empty command")
+	}
+	_, err := c.writer.Write(EncodeCommand(args...))
+	return err
+}
+
+// Flush 将缓冲区中的命令一次性写入底层连接。
+func (c *Client) Flush() error {
+	return c.writer.Flush()
+}
+
+// Do 发送单条命令、刷新缓冲区并读取一条响应。
+func (c *Client) Do(args ...string) (Reply, error) {
+	if err := c.WriteCommand(args...); err != nil {
+		return Reply{}, err
+	}
+	if err := c.Flush(); err != nil {
+		return Reply{}, err
+	}
+	return c.ReadReply()
+}
+
+// ReadReply 解析一条 RESP2 响应，支持 Simple String (+)、Error (-) 与 Bulk String ($)。
+func (c *Client) ReadReply() (Reply, error) {
+	kind, err := c.reader.ReadByte()
 	if err != nil {
-		return err
+		return Reply{}, err
 	}
-	header, err := input.ReadString('\n')
+	header, err := c.reader.ReadString('\n')
 	if err != nil {
-		return err
+		return Reply{}, err
 	}
-	if !strings.HasSuffix(header, "\r\n") {
-		return errors.New("响应头缺少 CRLF")
+	if !strings.HasSuffix(header, crlf) {
+		return Reply{}, errors.New("resp header missing CRLF")
 	}
-	header = strings.TrimSuffix(header, "\r\n")
-	switch kind {
-	case '+':
-		_, err = fmt.Fprintln(output, header)
-	case '-':
-		_, err = fmt.Fprintln(output, "(error)", header)
-	case '$':
+	header = strings.TrimSuffix(header, crlf)
+
+	switch ReplyType(kind) {
+	case ReplySimpleString:
+		return Reply{Type: ReplySimpleString, Value: header}, nil
+	case ReplyError:
+		return Reply{Type: ReplyError, Value: header}, nil
+	case ReplyBulkString:
 		if header == "-1" {
-			_, err = fmt.Fprintln(output, "(nil)")
-			return err
+			return Reply{Type: ReplyBulkString, IsNull: true}, nil
 		}
 		size, parseErr := strconv.Atoi(header)
-		if parseErr != nil || size < 0 || size > int(^uint(0)>>1)-2 {
-			return errors.New("无效的 bulk string 长度")
+		if parseErr != nil || size < 0 || size > maxBulkSize {
+			return Reply{}, fmt.Errorf("invalid bulk string length %q", header)
 		}
-		body := make([]byte, size+2)
-		if _, err := io.ReadFull(input, body); err != nil {
-			return err
+		payload := make([]byte, size+len(crlf))
+		if _, err := io.ReadFull(c.reader, payload); err != nil {
+			return Reply{}, err
 		}
-		if string(body[size:]) != "\r\n" {
-			return errors.New("bulk string 缺少结尾 CRLF")
+		if string(payload[size:]) != crlf {
+			return Reply{}, errors.New("bulk string missing trailing CRLF")
 		}
-		_, err = fmt.Fprintln(output, string(body[:size]))
+		return Reply{
+			Type:  ReplyBulkString,
+			Value: string(payload[:size]),
+		}, nil
 	default:
-		return fmt.Errorf("本客户端不支持响应类型 %q", kind)
+		return Reply{}, fmt.Errorf("unsupported RESP reply type %q", kind)
 	}
-	return err
 }
 
-// sendCommand 完整发送一条已编码的请求。io.Copy 处理短写，避免长博客只发出前一部分。
-func sendCommand(conn net.Conn, request []byte) error {
-	_, err := io.Copy(conn, bytes.NewReader(request))
-	return err
+type kvTestCase struct {
+	setCmd string
+	getCmd string
+	delCmd string
+	key    string
+	value  string
 }
 
-// runClient 管理一条持续连接。单次命令、交互模式和流水线共用同一编解码逻辑。
-// -pipe 先检查全部输入，再集中发送并依次读取响应；它不提供事务或原子性。
-func runClient(address string, args []string, fromStdin, pipeline bool) error {
-	if fromStdin && (pipeline || len(args) == 0) {
-		return errors.New("-x 须指定命令，且不能与 -pipe 同用")
-	}
-	if pipeline && len(args) != 0 {
-		return errors.New("-pipe 从 stdin 读取命令，不接受位置参数")
-	}
-	conn, err := net.Dial("tcp", address)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	responses := bufio.NewReader(conn)
-	if len(args) > 0 {
-		if fromStdin {
-			body, err := io.ReadAll(os.Stdin)
-			if err != nil {
-				return err
-			}
-			args = append(args, string(body))
-		}
-		if err := sendCommand(conn, encodeCommand(args)); err != nil {
-			return err
-		}
-		return readResponse(responses, os.Stdout)
-	}
+// buildBlogPost 构造超过 50KB、包含多行空格、\r\n、Markdown 代码块与中文的确定性博客正文。
+func buildBlogPost() string {
+	var section strings.Builder
+	section.WriteString("# KVStore 持久化与 RESP2 协议实践\r\n")
+	section.WriteString("正文包含  连续空格、中文内容、以及 RESP 控制字符 *3 $4 +OK -ERR。\r\n")
+	section.WriteString("```go\r\n")
+	section.WriteString("func main() {\r\n")
+	section.WriteString("    fmt.Println(\"Hello, 零声 KVStore!\")\r\n")
+	section.WriteString("}\r\n")
+	section.WriteString("```\r\n\r\n")
 
-	info, err := os.Stdin.Stat()
-	if err != nil {
-		return err
+	unit := section.String()
+	var blog strings.Builder
+	for i := 0; blog.Len() <= minBlogSizeBytes; i++ {
+		fmt.Fprintf(&blog, "## 第 %03d 节：原子快照与管道读写\r\n", i+1)
+		blog.WriteString(unit)
 	}
-	interactive := !pipeline && info.Mode()&os.ModeCharDevice != 0
-	input := bufio.NewReader(os.Stdin) // ReadString 可扩展，不受 Scanner 默认行长限制。
-	var batch bytes.Buffer
-	commandCount := 0
-	for {
-		if interactive {
-			fmt.Printf("%s> ", address)
-		}
-		line, readErr := input.ReadString('\n')
-		if readErr != nil && readErr != io.EOF {
-			return readErr
-		}
-		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-		if interactive && (strings.EqualFold(line, "quit") || strings.EqualFold(line, "exit")) {
-			return nil
-		}
-		fields, parseErr := splitCommand(line)
-		if parseErr != nil {
-			if !interactive {
-				return parseErr
-			}
-			fmt.Fprintln(os.Stderr, parseErr)
-		} else if len(fields) > 0 {
-			request := encodeCommand(fields)
-			if pipeline {
-				batch.Write(request)
-				commandCount++
-			} else {
-				if err := sendCommand(conn, request); err != nil {
-					return err
-				}
-				if err := readResponse(responses, os.Stdout); err != nil {
-					return err
-				}
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
+	return blog.String()
+}
+
+// pipelineTestCases 构造 10 条覆盖数组、哈希与跳表三种引擎的批量测试数据。
+func pipelineTestCases() []kvTestCase {
+	return []kvTestCase{
+		{setCmd: "SET", getCmd: "GET", delCmd: "DEL", key: "pipe:arr:0", value: "array value 0\r\n第二行"},
+		{setCmd: "SET", getCmd: "GET", delCmd: "DEL", key: "pipe:arr:1", value: "array value 1  with spaces"},
+		{setCmd: "SET", getCmd: "GET", delCmd: "DEL", key: "pipe:arr:2", value: "array *3\r\n$2\r\nok"},
+		{setCmd: "HSET", getCmd: "HGET", delCmd: "HDEL", key: "pipe:hash:0", value: "hash 中文值 0"},
+		{setCmd: "HSET", getCmd: "HGET", delCmd: "HDEL", key: "pipe:hash:1", value: "hash\r\nmultiline\r\n1"},
+		{setCmd: "HSET", getCmd: "HGET", delCmd: "HDEL", key: "pipe:hash:2", value: "hash `code` block 2"},
+		{setCmd: "SSET", getCmd: "SGET", delCmd: "SDEL", key: "pipe:skip:0", value: "skip value 0"},
+		{setCmd: "SSET", getCmd: "SGET", delCmd: "SDEL", key: "pipe:skip:1", value: "skip value 1\r\n第三行"},
+		{setCmd: "SSET", getCmd: "SGET", delCmd: "SDEL", key: "pipe:skip:2", value: "skip +OK -ERR $0"},
+		{setCmd: "SSET", getCmd: "SGET", delCmd: "SDEL", key: "pipe:skip:3", value: "skip final value 3"},
 	}
-	if pipeline && commandCount > 0 {
-		// 发送和读取并行推进，避免很大的批次让双方都阻塞在写 socket 上。
-		sent := make(chan error, 1)
-		go func() { sent <- sendCommand(conn, batch.Bytes()) }()
-		for i := 0; i < commandCount; i++ {
-			if err := readResponse(responses, os.Stdout); err != nil {
-				return err
-			}
-		}
-		return <-sent
+}
+
+func expectSimpleOK(reply Reply, label string) error {
+	if reply.Type == ReplyError {
+		return fmt.Errorf("%s failed with server error: %s", label, reply.Value)
+	}
+	if reply.Type != ReplySimpleString || reply.Value != "OK" {
+		return fmt.Errorf("%s unexpected reply: type=%q value=%q", label, reply.Type, reply.Value)
 	}
 	return nil
 }
 
-// main 解析连接选项后运行客户端。没有位置参数时显示交互提示符，exit/quit 退出。
-// 例：./build/kv-cli -x SSET blog:1 < article.md；多行命令用 -pipe < commands.txt。
+func expectBulkEqual(reply Reply, want, label string) error {
+	if reply.Type == ReplyError {
+		return fmt.Errorf("%s failed with server error: %s", label, reply.Value)
+	}
+	if reply.Type != ReplyBulkString || reply.IsNull {
+		return fmt.Errorf("%s expected non-null bulk string, got type=%q isNull=%v", label, reply.Type, reply.IsNull)
+	}
+	if reply.Value != want {
+		return fmt.Errorf("%s mismatch: got %d bytes, want %d bytes", label, len(reply.Value), len(want))
+	}
+	return nil
+}
+
+// cleanupTestKeys 在写入前清理同名旧测试键，使端到端测试支持重复执行。
+func cleanupTestKeys(client *Client, cases []kvTestCase) error {
+	if _, err := client.Do("DEL", blogKey); err != nil {
+		return fmt.Errorf("cleanup %s: %w", blogKey, err)
+	}
+	for _, tc := range cases {
+		if _, err := client.Do(tc.delCmd, tc.key); err != nil {
+			return fmt.Errorf("cleanup %s: %w", tc.key, err)
+		}
+	}
+	return nil
+}
+
+func runWriteAndSnapshotTests(client *Client) error {
+	blog := buildBlogPost()
+	if len(blog) <= minBlogSizeBytes {
+		return fmt.Errorf("generated blog size %d <= %d", len(blog), minBlogSizeBytes)
+	}
+	cases := pipelineTestCases()
+	if len(cases) != pipelineBatchSize {
+		return fmt.Errorf("pipeline case count %d != %d", len(cases), pipelineBatchSize)
+	}
+
+	if err := cleanupTestKeys(client, cases); err != nil {
+		return err
+	}
+
+	// 1. 长博客与特殊字符读写校验。
+	reply, err := client.Do("SET", blogKey, blog)
+	if err != nil {
+		return fmt.Errorf("SET %s: %w", blogKey, err)
+	}
+	if err := expectSimpleOK(reply, "SET "+blogKey); err != nil {
+		return err
+	}
+	reply, err = client.Do("GET", blogKey)
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", blogKey, err)
+	}
+	if err := expectBulkEqual(reply, blog, "GET "+blogKey); err != nil {
+		return err
+	}
+	fmt.Printf("[PASS] Long blog test (%d bytes verified byte-for-byte)\n", len(blog))
+
+	// 2. Pipeline 批量写入：连续写入缓冲区，最后一次 Flush 并读取全部响应。
+	for _, tc := range cases {
+		if err := client.WriteCommand(tc.setCmd, tc.key, tc.value); err != nil {
+			return fmt.Errorf("pipeline write %s %s: %w", tc.setCmd, tc.key, err)
+		}
+	}
+	if err := client.Flush(); err != nil {
+		return fmt.Errorf("pipeline flush: %w", err)
+	}
+	for i, tc := range cases {
+		reply, err := client.ReadReply()
+		if err != nil {
+			return fmt.Errorf("pipeline read #%d (%s %s): %w", i, tc.setCmd, tc.key, err)
+		}
+		if err := expectSimpleOK(reply, fmt.Sprintf("pipeline #%d %s %s", i, tc.setCmd, tc.key)); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("[PASS] Pipeline batch test (%d commands flushed together, all OK)\n", len(cases))
+
+	// 3. 手动触发快照。
+	reply, err = client.Do("SAVE")
+	if err != nil {
+		return fmt.Errorf("SAVE: %w", err)
+	}
+	if err := expectSimpleOK(reply, "SAVE"); err != nil {
+		return err
+	}
+	fmt.Println("[PASS] Manual SAVE command returned OK")
+	return nil
+}
+
+func runVerifyTests(client *Client) error {
+	blog := buildBlogPost()
+	reply, err := client.Do("GET", blogKey)
+	if err != nil {
+		return fmt.Errorf("verify GET %s: %w", blogKey, err)
+	}
+	if err := expectBulkEqual(reply, blog, "verify GET "+blogKey); err != nil {
+		return err
+	}
+	fmt.Printf("[PASS] Verify long blog (%d bytes matched after restart)\n", len(blog))
+
+	cases := pipelineTestCases()
+	for _, tc := range cases {
+		reply, err := client.Do(tc.getCmd, tc.key)
+		if err != nil {
+			return fmt.Errorf("verify %s %s: %w", tc.getCmd, tc.key, err)
+		}
+		if err := expectBulkEqual(reply, tc.value, "verify "+tc.getCmd+" "+tc.key); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("[PASS] Verify pipeline keys (%d keys matched after restart)\n", len(cases))
+	return nil
+}
+
 func main() {
-	host := flag.String("h", "127.0.0.1", "服务端地址")
-	port := flag.Int("p", 28888, "服务端端口")
-	fromStdin := flag.Bool("x", false, "将 stdin 原文作为最后一个参数")
-	pipeline := flag.Bool("pipe", false, "从 stdin 读取多行命令并流水线发送")
+	addr := flag.String("addr", defaultAddr, "KVStore server address")
+	verify := flag.Bool("verify", false, "Verify persisted blog and pipeline keys without writing")
 	flag.Parse()
-	address := net.JoinHostPort(*host, strconv.Itoa(*port))
-	if err := runClient(address, flag.Args(), *fromStdin, *pipeline); err != nil {
-		fmt.Fprintln(os.Stderr, "kv-cli:", err)
+
+	client, err := Dial(*addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "connect %s failed: %v\n", *addr, err)
+		os.Exit(1)
+	}
+	defer client.Close()
+
+	if *verify {
+		err = runVerifyTests(client)
+	} else {
+		err = runWriteAndSnapshotTests(client)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "test failed: %v\n", err)
 		os.Exit(1)
 	}
 }

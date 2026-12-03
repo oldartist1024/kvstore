@@ -50,6 +50,7 @@ const char *command[] = {
 	"RSET", "RGET", "RDEL", "RMOD", "REXIST",
 	"HSET", "HGET", "HDEL", "HMOD", "HEXIST",
 	"SSET", "SGET", "SDEL", "SMOD", "SEXIST",
+	"SAVE",
 };
 
 enum {
@@ -78,6 +79,8 @@ enum {
 	KVS_CMD_SDEL,
 	KVS_CMD_SMOD,
 	KVS_CMD_SEXIST,
+	// persistence
+	KVS_CMD_SAVE,
 
 	KVS_CMD_COUNT,
 };
@@ -93,11 +96,14 @@ static int find_command(const char *name) {
 	return KVS_CMD_COUNT;
 }
 
-// 检查命令的字段数量（包含命令名）。SET/MOD 类需要三个字段，其余需要两个。
+// 检查命令的字段数量（包含命令名）。SAVE 需要一个字段，SET/MOD 类需要三个字段，其余需要两个。
 // cmd 由 find_command() 获取，数量正确返回 1，否则返回 0。
 static int kvs_check_arguments(int cmd, int count) {
 	int expected_count = 2;
 	switch (cmd) {
+	case KVS_CMD_SAVE:
+		expected_count = 1;
+		break;
 	case KVS_CMD_SET:
 	case KVS_CMD_MOD:
 
@@ -284,6 +290,12 @@ int kvs_resp_protocol(char **tokens, size_t count, char **output, size_t *length
     // 未知命令或字段数量不符时直接拒绝，避免错误访问参数或调用引擎。
     if (cmd == KVS_CMD_COUNT || !kvs_check_arguments(cmd, (int)count))
         return kvs_resp_encode_error("ERR unknown command or wrong argument count", output, length);
+    // SAVE 同步落盘全量快照，不追加到增量日志。
+    if (cmd == KVS_CMD_SAVE) {
+        if (save_snapshot() < 0)
+            return kvs_resp_encode_error("ERR snapshot failed", output, length);
+        return kvs_resp_encode_simple("OK", output, length);
+    }
 
     char *key = tokens[1];
     char *value = count == 3 ? tokens[2] : NULL;
