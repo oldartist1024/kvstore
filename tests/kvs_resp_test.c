@@ -27,6 +27,7 @@ static void print_bytes(const char *data, size_t length) {
 static void demo_parse(const char *label, const char *input, size_t length,
                        kvs_resp_result_t expected) {
     kvs_resp_arg_t args[3] = {0};
+    // 用非零初值检查失败路径是否把两个输出都清零，防止调用方误消费半条命令。
     size_t count = 99;
     size_t consumed = 99;
 

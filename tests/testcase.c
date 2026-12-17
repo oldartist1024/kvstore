@@ -8,6 +8,8 @@
  */
 
 #include <errno.h>
+#include <time.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -39,45 +41,38 @@ static void send_msg(int connfd, const char *msg, size_t length) {
 	}
 }
 
-// 读取一条 RESP 响应；bulk 正文按长度读取，简单响应和错误保留类型前缀供断言。
-static void check_reply(const char *pattern, const char *casename, int verbose) {
-	char result[MAX_MSG_LENGTH];
-	if (!fgets(result, sizeof(result), response_stream)) {
-		fprintf(stderr, "==> FAILED -> %s, missing response\n", casename);
+// 逐字节核对完整 RESP 帧，遇到首个差异就退出，避免短错误响应导致等待剩余字节。
+static void check_reply(const char *expected, const char *name, int verbose) {
+	for (size_t i = 0; expected[i]; ++i) {
+		int actual = fgetc(response_stream);
+		if (actual == (unsigned char)expected[i]) continue;
+		fprintf(stderr, "FAIL %s at byte %zu: expected 0x%02x, got %d\n",
+		        name, i, (unsigned char)expected[i], actual);
+		exit(EXIT_FAILURE);
+	}
+	if (verbose) printf("PASS %s\n", name);
+}
+
+// 直接传字段长度，允许空值、空格和内嵌 NUL 进入服务端校验。
+static void check_args(int connfd, const kvs_resp_arg_t *args, size_t count,
+                       const char *pattern, const char *casename, int verbose) {
+	char *encoded;
+	size_t encoded_length;
+	if (kvs_resp_encode_command(args, count, &encoded, &encoded_length) < 0) {
+		perror("encode test command");
 		exit(1);
 	}
-	if (result[0] == '$') {
-		char *end;
-		long length = strtol(result + 1, &end, 10);
-		if (strcmp(end, "\r\n") != 0 || length < -1 ||
-		    length > (long)sizeof(result) - 3) {
-			fprintf(stderr, "==> FAILED -> %s, invalid bulk length\n", casename);
-			exit(1);
-		}
-		if (length >= 0) {
-			if (fread(result, 1, (size_t)length + 2, response_stream) != (size_t)length + 2 ||
-			    memcmp(result + length, "\r\n", 2) != 0) {
-				fprintf(stderr, "==> FAILED -> %s, incomplete bulk response\n", casename);
-				exit(1);
-			}
-			result[length + 2] = '\0';
-		}
-	} else if (result[0] != '+' && result[0] != '-') {
-		fprintf(stderr, "==> FAILED -> %s, expected RESP response\n", casename);
-		exit(1);
-	}
-	if (strcmp(result, pattern) != 0) {
-		fprintf(stderr, "==> FAILED -> %s, '%s' != '%s'\n", casename, result, pattern);
-		exit(1);
-	}
-	if (verbose) printf("==> PASS -> %s\n", casename);
+	send_msg(connfd, encoded, encoded_length);
+	free(encoded);
+	check_reply(pattern, casename, verbose);
 }
 
 // 将现有测试中的简单命令字段编码为 RESP，再发送并检查响应。
-static void check_response(int connfd, char *msg, char *pattern, char *casename, int verbose) {
+static void check_response(int connfd, const char *msg, const char *pattern,
+                           const char *casename, int verbose) {
 	char request[MAX_MSG_LENGTH];
 	int length = snprintf(request, sizeof(request), "%s", msg);
-	if (length < 0 || length >= sizeof(request)) {
+	if (length < 0 || (size_t)length >= sizeof(request)) {
 		fprintf(stderr, "==> FAILED -> %s, request is too long\n", casename);
 		exit(1);
 	}
@@ -91,15 +86,7 @@ static void check_response(int connfd, char *msg, char *pattern, char *casename,
 		args[count].data = token;
 		args[count++].length = strlen(token);
 	}
-	char *encoded;
-	size_t encoded_length;
-	if (kvs_resp_encode_command(args, count, &encoded, &encoded_length) < 0) {
-		perror("encode test command");
-		exit(1);
-	}
-	send_msg(connfd, encoded, encoded_length);
-	free(encoded);
-	check_reply(pattern, casename, verbose);
+	check_args(connfd, args, count, pattern, casename, verbose);
 }
 
 // 一次提交十条 SSET，再依次读取响应，用 SGET 和 SDEL 验证及清理数据。
@@ -133,7 +120,7 @@ static void batch_testcase(int connfd) {
 	for (int i = 0; i < 10; ++i) {
 		char expected[16];
 		snprintf(request, sizeof(request), "SGET batch-%ld-%d", pid, i);
-		snprintf(expected, sizeof(expected), "%d\r\n", i);
+		snprintf(expected, sizeof(expected), "$1\r\n%d\r\n", i);
 		check_response(connfd, request, expected, "batch SGET", 1);
 
 		snprintf(request, sizeof(request), "SDEL batch-%ld-%d", pid, i);
@@ -141,7 +128,8 @@ static void batch_testcase(int connfd) {
 	}
 }
 
-void testcase(int connfd, char *msg, char *pattern, char *casename) {
+// 发送单条文本用例并打印核对结果。含空格或二进制字段的请求直接使用 check_args。
+static void testcase(int connfd, const char *msg, const char *pattern, const char *casename) {
 	check_response(connfd, msg, pattern, casename, 1);
 }
 
@@ -167,21 +155,7 @@ int connect_tcpserver(const char *ip, unsigned short port) {
 }
 
 
-void array_testcase(int connfd) {
-
-	testcase(connfd, "SET Teacher King", "+OK\r\n", "SET-Teacher");
-	testcase(connfd, "GET Teacher", "King\r\n", "GET-Teacher");
-	testcase(connfd, "MOD Teacher Darren", "+OK\r\n", "MOD-Teacher");
-	testcase(connfd, "GET Teacher", "Darren\r\n", "GET-Teacher");
-	testcase(connfd, "EXIST Teacher", "+EXIST\r\n", "GET-Teacher");
-	testcase(connfd, "DEL Teacher", "+OK\r\n", "DEL-Teacher");
-	testcase(connfd, "GET Teacher", "$-1\r\n", "GET-Teacher");
-	testcase(connfd, "MOD Teacher KING", "-ERR key does not exist\r\n", "MOD-Teacher");
-	testcase(connfd, "EXIST Teacher", "+NO EXIST\r\n", "GET-Teacher");
-
-}
-
-/* 数组引擎顺序执行 10000 轮，每轮 9 条命令；按 90000 次请求计算 QPS。 */
+// 在同一连接上重复执行数组操作，用固定响应检查每一轮结果。
 void array_testcase_1w(int connfd) {
 
 	int count = 10000;
@@ -193,9 +167,9 @@ void array_testcase_1w(int connfd) {
 	for (i = 0;i < count;i ++) {
 
 		testcase(connfd, "SET Teacher King", "+OK\r\n", "SET-Teacher");
-		testcase(connfd, "GET Teacher", "King\r\n", "GET-Teacher");
+		testcase(connfd, "GET Teacher", "$4\r\nKing\r\n", "GET-Teacher");
 		testcase(connfd, "MOD Teacher Darren", "+OK\r\n", "MOD-Teacher");
-		testcase(connfd, "GET Teacher", "Darren\r\n", "GET-Teacher");
+		testcase(connfd, "GET Teacher", "$6\r\nDarren\r\n", "GET-Teacher");
 		testcase(connfd, "EXIST Teacher", "+EXIST\r\n", "GET-Teacher");
 		testcase(connfd, "DEL Teacher", "+OK\r\n", "DEL-Teacher");
 		testcase(connfd, "GET Teacher", "$-1\r\n", "GET-Teacher");
@@ -214,20 +188,6 @@ void array_testcase_1w(int connfd) {
 }
 
 
-void rbtree_testcase(int connfd) {
-
-	testcase(connfd, "RSET Teacher King", "+OK\r\n", "RSET-Teacher");
-	testcase(connfd, "RGET Teacher", "King\r\n", "RGET-King-Teacher");
-	testcase(connfd, "RMOD Teacher Darren", "+OK\r\n", "RMOD-D-Teacher");
-	testcase(connfd, "RGET Teacher", "Darren\r\n", "RGET-Darren-Teacher");
-	testcase(connfd, "REXIST Teacher", "+EXIST\r\n", "REXIST-Teacher");
-	testcase(connfd, "RDEL Teacher", "+OK\r\n", "RDEL-Teacher");
-	testcase(connfd, "RGET Teacher", "$-1\r\n", "RGET-K-Teacher");
-	testcase(connfd, "RMOD Teacher KING", "-ERR key does not exist\r\n", "RMOD-K-Teacher");
-	testcase(connfd, "REXIST Teacher", "+NO EXIST\r\n", "REXIST-Teacher");
-
-}
-
 /* 红黑树引擎顺序执行 10000 轮基础 CRUD/EXIST 用例。 */
 void rbtree_testcase_1w(int connfd) {
 
@@ -240,9 +200,9 @@ void rbtree_testcase_1w(int connfd) {
 	for (i = 0;i < count;i ++) {
 
 		testcase(connfd, "RSET Teacher King", "+OK\r\n", "RSET-Teacher");
-		testcase(connfd, "RGET Teacher", "King\r\n", "RGET-King-Teacher");
+		testcase(connfd, "RGET Teacher", "$4\r\nKing\r\n", "RGET-King-Teacher");
 		testcase(connfd, "RMOD Teacher Darren", "+OK\r\n", "RMOD-D-Teacher");
-		testcase(connfd, "RGET Teacher", "Darren\r\n", "RGET-Darren-Teacher");
+		testcase(connfd, "RGET Teacher", "$6\r\nDarren\r\n", "RGET-Darren-Teacher");
 		testcase(connfd, "REXIST Teacher", "+EXIST\r\n", "REXIST-Teacher");
 		testcase(connfd, "RDEL Teacher", "+OK\r\n", "RDEL-Teacher");
 		testcase(connfd, "RGET Teacher", "$-1\r\n", "RGET-K-Teacher");
@@ -283,7 +243,7 @@ void rbtree_testcase_3w(int connfd) {
 		snprintf(cmd, 128, "RGET Teacher%d", i);
 
 		char result[128] = {0};
-		snprintf(result, 128, "King%d\r\n", i);
+		snprintf(result, 128, "$%d\r\nKing%d\r\n", snprintf(NULL, 0, "King%d", i), i);
 		
 		testcase(connfd, cmd, result, "RGET-King-Teacher");
 	}
@@ -304,38 +264,23 @@ void rbtree_testcase_3w(int connfd) {
 
 }
 
-void hash_testcase(int connfd) {
-
-	testcase(connfd, "HSET Teacher King", "+OK\r\n", "HSET-Teacher");
-	testcase(connfd, "HGET Teacher", "King\r\n", "HGET-King-Teacher");
-	testcase(connfd, "HMOD Teacher Darren", "+OK\r\n", "HMOD-D-Teacher");
-	testcase(connfd, "HGET Teacher", "Darren\r\n", "HGET-Darren-Teacher");
-	testcase(connfd, "HEXIST Teacher", "+EXIST\r\n", "HEXIST-Teacher");
-	testcase(connfd, "HDEL Teacher", "+OK\r\n", "HDEL-Teacher");
-	testcase(connfd, "HGET Teacher", "$-1\r\n", "HGET-K-Teacher");
-	testcase(connfd, "HMOD Teacher KING", "-ERR key does not exist\r\n", "HMOD-K-Teacher");
-	testcase(connfd, "HEXIST Teacher", "+NO EXIST\r\n", "HEXIST-Teacher");
-
-}
-
-
 /* 基础操作、重复插入、删除后的查询及相邻节点。 */
 void skiptable_testcase(int connfd) {
 	testcase(connfd, "SSET skip:b King", "+OK\r\n", "SSET-b");
 	testcase(connfd, "SSET skip:a Alice", "+OK\r\n", "SSET-a");
 	testcase(connfd, "SSET skip:c Carol", "+OK\r\n", "SSET-c");
 	testcase(connfd, "SSET skip:b Other", "-ERR key already exists\r\n", "SSET-duplicate");
-	testcase(connfd, "SGET skip:b", "King\r\n", "SGET-original");
+	testcase(connfd, "SGET skip:b", "$4\r\nKing\r\n", "SGET-original");
 	testcase(connfd, "SMOD skip:b Darren", "+OK\r\n", "SMOD-b");
-	testcase(connfd, "SGET skip:b", "Darren\r\n", "SGET-modified");
+	testcase(connfd, "SGET skip:b", "$6\r\nDarren\r\n", "SGET-modified");
 	testcase(connfd, "SEXIST skip:b", "+EXIST\r\n", "SEXIST-b");
 	testcase(connfd, "SDEL skip:b", "+OK\r\n", "SDEL-b");
 	testcase(connfd, "SGET skip:b", "$-1\r\n", "SGET-deleted");
 	testcase(connfd, "SMOD skip:b Other", "-ERR key does not exist\r\n", "SMOD-missing");
 	testcase(connfd, "SDEL skip:b", "-ERR key does not exist\r\n", "SDEL-missing");
 	testcase(connfd, "SEXIST skip:b", "+NO EXIST\r\n", "SEXIST-missing");
-	testcase(connfd, "SGET skip:a", "Alice\r\n", "SGET-left");
-	testcase(connfd, "SGET skip:c", "Carol\r\n", "SGET-right");
+	testcase(connfd, "SGET skip:a", "$5\r\nAlice\r\n", "SGET-left");
+	testcase(connfd, "SGET skip:c", "$5\r\nCarol\r\n", "SGET-right");
 	testcase(connfd, "SDEL skip:a", "+OK\r\n", "SDEL-a");
 	testcase(connfd, "SDEL skip:c", "+OK\r\n", "SDEL-c");
 }
@@ -355,7 +300,8 @@ void skiptable_testcase_3w(int connfd) {
 
 	for (int i = 0; i < count; ++i) {
 		snprintf(cmd, sizeof(cmd), "SGET skip:bench:%d", i);
-		snprintf(expected, sizeof(expected), "value%d\r\n", i);
+		snprintf(expected, sizeof(expected), "$%d\r\nvalue%d\r\n",
+		         snprintf(NULL, 0, "value%d", i), i);
 		check_response(connfd, cmd, expected, cmd, 0);
 	}
 
@@ -371,18 +317,190 @@ void skiptable_testcase_3w(int connfd) {
 		3 * count, time_used, qps);
 }
 
-// testcase 192.168.243.131  2000
-/* 参数：./testcase <server_ip> <port> <mode>；模式 6 运行批量用例。 */
+// 每个引擎独立执行相同的操作序列。NULL 表示省略 value，空串是合法的第三个参数。
+static void test_engine(int fd, const char *prefix) {
+	static const struct {
+		const char *op;
+		const char *value;
+		const char *reply;
+		const char *name;
+	} cases[] = {
+		{"GET",   NULL,    "$-1\r\n", "missing key"},
+		{"EXIST", NULL,    "+NO EXIST\r\n", "missing key"},
+		{"SET",   "King",  "+OK\r\n", "insert"},
+		{"GET",   NULL,    "$4\r\nKing\r\n", "read"},
+		{"EXIST", NULL,    "+EXIST\r\n", "present"},
+		{"SET",   "Alice", "-ERR key already exists\r\n", "duplicate"},
+		{"GET",   NULL,    "$4\r\nKing\r\n", "duplicate preserves value"},
+		{"MOD",   "",      "+OK\r\n", "empty value"},
+		{"GET",   NULL,    "$0\r\n\r\n", "empty is not null"},
+		{"MOD",   "a b\r\nc", "+OK\r\n", "spaces and CRLF"},
+		{"GET",   NULL,    "$6\r\na b\r\nc\r\n", "read multiline value"},
+		{"DEL",   NULL,    "+OK\r\n", "delete"},
+		{"GET",   NULL,    "$-1\r\n", "after delete"},
+		{"DEL",   NULL,    "-ERR key does not exist\r\n", "already deleted"},
+		{"MOD",   "Bob",   "-ERR key does not exist\r\n", "missing key"},
+	};
+
+	// 只替换引擎前缀，预期的 RESP 字节由用例表独立给出，避免复用服务端的响应规则。
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		char command[16];
+		int n = snprintf(command, sizeof(command), "%s%s", prefix, cases[i].op);
+		if (n < 0 || (size_t)n >= sizeof(command)) exit(EXIT_FAILURE);
+		const char *value = cases[i].value;
+		kvs_resp_arg_t args[] = {
+			{command, (size_t)n}, {"test:key", 8}, {value, value ? strlen(value) : 0}
+		};
+		char label[96];
+		snprintf(label, sizeof(label), "%s %s", command, cases[i].name);
+		check_args(fd, args, value ? 3 : 2, cases[i].reply, label, 1);
+	}
+}
+
+// 同一键在四个引擎同时存在。删除数组中的键后，其余三个值仍应可读。
+static void test_engine_isolation(int fd) {
+	testcase(fd, "SET iso:key A", "+OK\r\n", "SET");
+	testcase(fd, "RSET iso:key R", "+OK\r\n", "RSET");
+	testcase(fd, "HSET iso:key H", "+OK\r\n", "HSET");
+	testcase(fd, "SSET iso:key S", "+OK\r\n", "SSET");
+	testcase(fd, "GET iso:key", "$1\r\nA\r\n", "GET isolated");
+	testcase(fd, "DEL iso:key", "+OK\r\n", "DEL");
+	testcase(fd, "GET iso:key", "$-1\r\n", "GET deleted");
+	testcase(fd, "RGET iso:key", "$1\r\nR\r\n", "RGET isolated");
+	testcase(fd, "HGET iso:key", "$1\r\nH\r\n", "HGET isolated");
+	testcase(fd, "SGET iso:key", "$1\r\nS\r\n", "SGET isolated");
+	testcase(fd, "RDEL iso:key", "+OK\r\n", "RDEL");
+	testcase(fd, "HDEL iso:key", "+OK\r\n", "HDEL");
+	testcase(fd, "SDEL iso:key", "+OK\r\n", "SDEL");
+}
+
+// 检查大小写、参数数量和内嵌 NUL，最后再查询一次以确认被拒绝的写入没有留下数据。
+static void test_invalid_commands(int fd) {
+	const char *error = "-ERR unknown command or wrong argument count\r\n";
+	const char *requests[] = {
+		"UNKNOWN", "get test:key", "GET", "SET test:key", "RGET key extra",
+		"HMOD key", "SDEL", "EXIST key extra", "SAVE extra"
+	};
+	for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i)
+		testcase(fd, requests[i], error, requests[i]);
+
+	kvs_resp_arg_t extra[] = {{"SET", 3}, {"test:key", 8}, {"a", 1}, {"b", 1}};
+	check_args(fd, extra, 4, error, "SET extra argument", 1);
+
+	kvs_resp_arg_t nul[] = {{"SET", 3}, {"test:key", 8}, {"a\0b", 3}};
+	check_args(fd, nul, 3, "-ERR embedded NUL is not supported\r\n", "SET with NUL", 1);
+	testcase(fd, "GET test:key", "$-1\r\n", "invalid writes leave no key");
+}
+
+// 模式 7 在空测试实例上运行，覆盖普通命令和连接连续处理多条请求的行为。
+static void run_regression(int fd) {
+	test_engine(fd, "");
+	test_engine(fd, "R");
+	test_engine(fd, "H");
+	test_engine(fd, "S");
+	skiptable_testcase(fd);
+	test_engine_isolation(fd);
+	test_invalid_commands(fd);
+	batch_testcase(fd);
+	testcase(fd, "SAVE", "+OK\r\n", "SAVE");
+	puts("All regression tests passed.");
+}
+
+
+// 同机压测时可传入服务端 PID。读取服务端 RSS 和匿名驻留内存，排除客户端开销。
+static void report_server_memory(int pid) {
+	if (!pid) return;
+	char path[64], line[128];
+	snprintf(path, sizeof(path), "/proc/%d/smaps_rollup", pid);
+	FILE *fp = fopen(path, "r");
+	if (!fp) {
+		perror(path);
+		exit(EXIT_FAILURE);
+	}
+	long rss = -1, anon = -1;
+	while (fgets(line, sizeof(line), fp)) {
+		sscanf(line, "Rss: %ld", &rss);
+		sscanf(line, "Anonymous: %ld", &anon);
+	}
+	fclose(fp);
+	if (rss < 0 || anon < 0) {
+		fprintf(stderr, "missing memory counters in %s\n", path);
+		exit(EXIT_FAILURE);
+	}
+	printf(" RSS=%ldKiB Anonymous=%ldKiB", rss, anon);
+}
+
+// 模式 8 在独立空库运行。每批 16 条，固定 10 字节 key 和 8 字节 value。
+// 两次写入使用同一批 key，观察删除后内存块的复用。最后一轮删除清理测试数据。
+static void rbtree_small_objects(int fd, int pid) {
+	const int count = 100000, batch = 16;
+	const char *phases[] = {"insert", "delete", "refill", "cleanup"};
+	printf("baseline");
+	report_server_memory(pid);
+	puts("");
+	for (int phase = 0; phase < 4; ++phase) {
+		int insert = phase % 2 == 0;
+		const char *cmd = insert ? "RSET" : "RDEL";
+		struct timespec start, end;
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		for (int i = 0; i < count; i += batch) {
+			char request[MAX_MSG_LENGTH];
+			size_t length = 0;
+			int n = count - i < batch ? count - i : batch;
+			for (int j = 0; j < n; ++j) {
+				char key[32];
+				snprintf(key, sizeof(key), "mp%08d", i + j);
+				kvs_resp_arg_t args[] = {{cmd, 4}, {key, strlen(key)}, {"12345678", 8}};
+				char *encoded;
+				size_t len;
+				if (kvs_resp_encode_command(args, insert ? 3 : 2, &encoded, &len) < 0) {
+					perror("encode benchmark command");
+					exit(EXIT_FAILURE);
+				}
+				if (len > sizeof(request) - length) {
+					free(encoded);
+					fprintf(stderr, "benchmark batch too long\n");
+					exit(EXIT_FAILURE);
+				}
+				memcpy(request + length, encoded, len);
+				length += len;
+				free(encoded);
+			}
+			send_msg(fd, request, length);
+			for (int j = 0; j < n; ++j) check_reply("+OK\r\n", cmd, 0);
+		}
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		double seconds = end.tv_sec - start.tv_sec + (end.tv_nsec - start.tv_nsec) / 1e9;
+		printf("%s count=%d seconds=%.6f QPS=%.0f", phases[phase], count, seconds, count / seconds);
+		report_server_memory(pid);
+		puts("");
+		fflush(stdout);
+	}
+}
+
 int main(int argc, char *argv[]) {
 
-	if (argc != 4) {
-		printf("arg error\n");
+	if (argc != 4 && !(argc == 5 && strcmp(argv[3], "8") == 0)) {
+		fprintf(stderr, "usage: %s ip port mode [server_pid for mode 8]\n", argv[0]);
 		return -1;
 	}
 
 	char *ip = argv[1];
 	int port = atoi(argv[2]);
-	int mode = atoi(argv[3]);
+	if (strlen(argv[3]) != 1 || argv[3][0] < '0' || argv[3][0] > '8') {
+		fprintf(stderr, "mode must be 0..8\n");
+		return EXIT_FAILURE;
+	}
+	int mode = argv[3][0] - '0';
+
+	int pid = 0;
+	if (argc == 5) {
+		char *end;
+		errno = 0;
+		long value = strtol(argv[4], &end, 10);
+		if (errno || *end || value <= 0 || value > INT_MAX) return EXIT_FAILURE;
+		pid = (int)value;
+	}
 
 	int connfd = connect_tcpserver(ip, port);
 	if (connfd < 0) return EXIT_FAILURE;
@@ -400,21 +518,20 @@ int main(int argc, char *argv[]) {
 	} else if (mode == 2) {
 		array_testcase_1w(connfd);
 	} else if (mode == 3) {
-		hash_testcase(connfd);
+		test_engine(connfd, "H");
 	} else if (mode == 4) {
 		skiptable_testcase(connfd);
 	} else if (mode == 5) {
 		skiptable_testcase_3w(connfd);
-	}else if (mode == 6) {
+	} else if (mode == 6) {
 		batch_testcase(connfd);
-		fclose(response_stream);
-		return 0;
+	} else if (mode == 7) {
+		run_regression(connfd);
+	} else if (mode == 8) {
+		rbtree_small_objects(connfd, pid);
 	}
 
 	fclose(response_stream);
 	return 0;
 	
 }
-
-
-
